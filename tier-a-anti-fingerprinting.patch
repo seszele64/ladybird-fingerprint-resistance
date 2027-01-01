@@ -1,0 +1,2751 @@
+--- a/Base/res/ladybird/about-pages/settings.html
++++ b/Base/res/ladybird/about-pages/settings.html
+@@ -1296,6 +1296,13 @@
+                             </label>
+                             <input id="global-privacy-control-toggle" type="checkbox" switch />
+                         </div>
++                        <div class="card-group inline-container control-row">
++                            <label for="anti-fingerprinting-toggle">
++                                Anti-fingerprinting protection
++                                <p class="description">Report one uniform browser identity to every website.</p>
++                            </label>
++                            <input id="anti-fingerprinting-toggle" type="checkbox" switch />
++                        </div>
+                     </div>
+                 </div>
+ 
+--- a/Base/res/ladybird/about-pages/settings/privacy.js
++++ b/Base/res/ladybird/about-pages/settings/privacy.js
+@@ -23,6 +23,7 @@
+ const clearBrowsingDataTimeRange = document.querySelector("#clear-browsing-data-time-range");
+ 
+ const globalPrivacyControlToggle = document.querySelector("#global-privacy-control-toggle");
++const antiFingerprintingToggle = document.querySelector("#anti-fingerprinting-toggle");
+ 
+ const passkeysDescription = document.querySelector("#passkeys-description");
+ const passkeysList = document.querySelector("#passkeys-list");
+@@ -32,6 +33,9 @@
+     if (Object.hasOwn(settings, "globalPrivacyControl")) {
+         globalPrivacyControlToggle.checked = settings.globalPrivacyControl;
+     }
++    if (Object.hasOwn(settings, "antiFingerprinting")) {
++        antiFingerprintingToggle.checked = settings.antiFingerprinting;
++    }
+ }
+ 
+ function updateBrowsingDataSizes(sizes) {
+@@ -193,6 +197,10 @@
+     ladybird.sendMessage("setGlobalPrivacyControl", globalPrivacyControlToggle.checked);
+ });
+ 
++antiFingerprintingToggle.addEventListener("change", () => {
++    ladybird.sendMessage("setAntiFingerprinting", antiFingerprintingToggle.checked);
++});
++
+ document.addEventListener("WebUILoaded", estimateBrowsingDataSizes);
+ 
+ document.addEventListener("WebUIMessage", event => {
+--- a/Libraries/LibFetch/Fetch/Fetching/RequestHeaders.cpp
++++ b/Libraries/LibFetch/Fetch/Fetching/RequestHeaders.cpp
+@@ -7,6 +7,7 @@
+ #include <AK/StringBuilder.h>
+ #include <LibFetch/Fetch/Fetching/RequestHeaders.h>
+ #include <LibHTTP/Header.h>
++#include <LibWebCommon/Loader/UserAgent.h>
+ 
+ namespace Web::Fetch::Fetching {
+ 
+@@ -77,7 +78,10 @@
+ {
+     if (!request.header_list()->contains("Accept-Language"sv)) {
+         StringBuilder accept_language;
+-        accept_language.join(","sv, loader_config.preferred_languages);
++        if (loader_config.anti_fingerprinting)
++            accept_language.append(anti_fingerprinting_accept_language);
++        else
++            accept_language.join(","sv, loader_config.preferred_languages);
+ 
+         auto header = HTTP::Header::isomorphic_encode("Accept-Language"sv, accept_language.string_view());
+         request.header_list()->append(move(header));
+--- a/Libraries/LibFetch/Fetch/Infrastructure/HTTP.cpp
++++ b/Libraries/LibFetch/Fetch/Infrastructure/HTTP.cpp
+@@ -7,12 +7,18 @@
+ #include <LibFetch/Fetch/Infrastructure/HTTP.h>
+ #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+ #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
++#include <LibWebCommon/Loader/UserAgent.h>
+ 
+ namespace Web::Fetch::Infrastructure {
+ 
+ // https://fetch.spec.whatwg.org/#default-user-agent-value
+ String default_user_agent_value(LoaderConfig const& loader_config, URL::Origin const& top_level_origin, URL::Origin const& origin)
+ {
++    // While anti-fingerprinting is enabled, every content request carries the frozen Tier A identity, taking
++    // precedence over --user-agent-preset and per-site compatibility-mode UA overrides.
++    if (loader_config.anti_fingerprinting)
++        return MUST(String::from_utf8(anti_fingerprinting_user_agent));
++
+     // A default `User-Agent` value is an implementation-defined header value for the `User-Agent` header.
+     return loader_config.user_agent_for(top_level_origin, origin);
+ }
+--- a/Libraries/LibWeb/HTML/Navigator.cpp
++++ b/Libraries/LibWeb/HTML/Navigator.cpp
+@@ -29,17 +29,29 @@
+ 
+ void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
+ {
++    if (ResourceLoader::anti_fingerprinting_enabled()) {
++        on_value(context, anti_fingerprinting_user_agent.bytes());
++        return;
++    }
++
+     auto user_agent = Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
+     on_value(context, user_agent.bytes());
+ }
+ 
+ void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes))
+ {
+-    on_value(context, default_platform.bytes());
++    auto platform = ResourceLoader::anti_fingerprinting_enabled() ? anti_fingerprinting_platform : default_platform;
++    on_value(context, platform.bytes());
+ }
+ 
+ void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes))
+ {
++    if (ResourceLoader::anti_fingerprinting_enabled()) {
++        on_language(context, "en-US"sv.bytes());
++        on_language(context, "en"sv.bytes());
++        return;
++    }
++
+     auto loader_config = current_loader_config();
+     for (auto const& preferred_language : loader_config->config.preferred_languages)
+         on_language(context, preferred_language.bytes());
+@@ -52,7 +64,14 @@
+ 
+ u32 web_html_hardware_concurrency()
+ {
+-    return Core::System::hardware_concurrency();
++    auto logical_processors = Core::System::hardware_concurrency();
++
++    // Tier A caps the count at four and falls back to one when the real count is unavailable; it applies before the
++    // navigator compatibility mode's cap, which can only lower a count this one leaves at or below four.
++    if (ResourceLoader::anti_fingerprinting_enabled())
++        return logical_processors == 0 ? 1 : min(logical_processors, 4u);
++
++    return logical_processors;
+ }
+ 
+ u64 web_html_physical_memory_bytes()
+--- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
++++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
+@@ -8,11 +8,14 @@
+ #include <AK/AllOf.h>
+ #include <AK/Atomic.h>
+ #include <AK/Debug.h>
++#include <AK/Mutex.h>
+ #include <AK/NeverDestroyed.h>
++#include <AK/Utf16String.h>
+ #include <LibCore/Directory.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibCore/Resource.h>
+ #include <LibCore/System.h>
++#include <LibCore/TimeZone.h>
+ #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+ #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+ #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+@@ -28,6 +31,7 @@
+ #include <LibRequests/RequestClient.h>
+ #include <LibURL/ExtensionScheme.h>
+ #include <LibURL/Parser.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/DOM/Document.h>
+ #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+ #include <LibWeb/Loader/ResourceLoader.h>
+@@ -141,6 +145,66 @@
+     web_html_set_source_text_syntaxes(mode == NavigatorCompatibilityMode::Chrome);
+ }
+ 
++bool ResourceLoader::anti_fingerprinting_enabled()
++{
++    return current_loader_config()->config.anti_fingerprinting;
++}
++
++namespace {
++
++struct AntiFingerprintingTimeZoneState {
++    Mutex mutex;
++    bool tier_a_time_zone_active { false };
++    Optional<Utf16String> configured_time_zone;
++};
++
++AntiFingerprintingTimeZoneState& anti_fingerprinting_time_zone_state()
++{
++    static NeverDestroyed<AntiFingerprintingTimeZoneState> state;
++    return *state;
++}
++
++// Makes the process use UTC while Tier A is enabled, and puts the configured time zone back when it is disabled. The
++// setting arrives repeatedly with the same value, so the first delivery records the configured zone and the rest do
++// nothing. The JavaScript engine of every thread keeps its own copy of the zone, so its cache is cleared after each
++// change.
++void apply_anti_fingerprinting_time_zone(bool enabled)
++{
++    auto& state = anti_fingerprinting_time_zone_state();
++    Optional<Utf16String> time_zone_to_apply;
++
++    {
++        MutexLocker locker { state.mutex };
++
++        if (state.tier_a_time_zone_active == enabled)
++            return;
++
++        if (enabled) {
++            // Remember the zone the process would otherwise report (`--default-time-zone` or the host's zone) so that
++            // disabling puts that exact zone back rather than merely re-detecting the host's.
++            state.configured_time_zone = Core::TimeZone::current_time_zone();
++            time_zone_to_apply = "UTC"_utf16;
++        } else {
++            time_zone_to_apply = state.configured_time_zone;
++            state.configured_time_zone.clear();
++        }
++
++        state.tier_a_time_zone_active = enabled;
++    }
++
++    if (time_zone_to_apply.has_value())
++        (void)Core::TimeZone::set_current_time_zone(time_zone_to_apply->utf16_view());
++    Bindings::clear_javascript_system_time_zone_cache();
++}
++
++}
++
++void ResourceLoader::set_anti_fingerprinting_enabled(bool enabled)
++{
++    update_loader_config([&](auto& config) { config.anti_fingerprinting = enabled; });
++    apply_anti_fingerprinting_time_zone(enabled);
++}
++
+ void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
+ {
+     request_client->on_request_server_died = [this, top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()]() {
+--- a/Libraries/LibWeb/Loader/ResourceLoader.h
++++ b/Libraries/LibWeb/Loader/ResourceLoader.h
+@@ -91,9 +91,16 @@
+ 
+     // The engine the navigator claims to be. A process-wide setting, readable before the loader exists: the bindings
+     // consult it while they build a realm's global object.
+-    static NavigatorCompatibilityMode navigator_compatibility_mode() { return s_navigator_compatibility_mode; }
++    // Tier A reports one compatibility mode and identity regardless of the mode configured in this process.
++    static NavigatorCompatibilityMode navigator_compatibility_mode() { return anti_fingerprinting_enabled() ? NavigatorCompatibilityMode::Chrome : static_cast<NavigatorCompatibilityMode>(s_navigator_compatibility_mode); }
+     static void set_navigator_compatibility_mode(NavigatorCompatibilityMode);
+ 
++    // Whether the process reports the uniform Tier A anti-fingerprinting identity. A process-wide setting, readable
++    // before the loader exists: the bindings and pages consult it while they build a realm or expose the screen. A
++    // live change to it goes through set_anti_fingerprinting_enabled(), the one place that applies the state.
++    static bool anti_fingerprinting_enabled();
++    static void set_anti_fingerprinting_enabled(bool);
++
+ private:
+     explicit ResourceLoader(GC::Heap&);
+ 
+--- a/Libraries/LibWeb/Page/Page.cpp
++++ b/Libraries/LibWeb/Page/Page.cpp
+@@ -54,6 +54,7 @@
+ #include <LibWeb/HTML/Window.h>
+ #include <LibWeb/HTML/WindowProxy.h>
+ #include <LibWeb/Layout/Node.h>
++#include <LibWeb/Loader/ResourceLoader.h>
+ #include <LibWeb/MediaCapture/MediaDevices.h>
+ #include <LibWeb/MediaClient/RemotePlaybackManager.h>
+ #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
+@@ -411,6 +412,19 @@
+     };
+ }
+ 
++// Tier A exposes the screen size rounded down to a multiple of 200 CSS pixels, so that the real device cannot be
++// singled out. Zero and negative dimensions stay zero; there is no upward rounding.
++static CSSPixelRect anti_fingerprinting_bucketed_screen_area(CSSPixelRect area)
++{
++    auto bucket = [](CSSPixels value) {
++        auto integer_value = value.to_int();
++        if (integer_value <= 0)
++            return CSSPixels(0);
++        return CSSPixels((integer_value / 200) * 200);
++    };
++    return { area.x(), area.y(), bucket(area.width()), bucket(area.height()) };
++}
++
+ // https://drafts.csswg.org/cssom-view-1/#web-exposed-screen-area
+ CSSPixelRect Page::web_exposed_screen_area() const
+ {
+@@ -424,7 +438,10 @@
+     // NB: This is the area of the output device in CSS pixels at a zoom level of 1. Like Chrome and Safari, we leave the
+     //     page zoom out of it, so zooming in doesn't make sites switch to their tablet or phone layouts.
+     //     See: https://github.com/LadybirdBrowser/ladybird/pull/4084
+-    return device_pixel_rect_in_css_pixels_ignoring_zoom(*m_client, m_client->screen_rect());
++    auto area = device_pixel_rect_in_css_pixels_ignoring_zoom(*m_client, m_client->screen_rect());
++    if (ResourceLoader::anti_fingerprinting_enabled())
++        return anti_fingerprinting_bucketed_screen_area(area);
++    return area;
+ }
+ 
+ // https://drafts.csswg.org/cssom-view-1/#web-exposed-available-screen-area
+@@ -439,7 +456,10 @@
+     //    - The area of the output device, in CSS pixels.
+     //    - The area of the viewport, in CSS pixels.
+     // NB: This is the available area of the output device, at a zoom level of 1 like web_exposed_screen_area().
+-    return device_pixel_rect_in_css_pixels_ignoring_zoom(*m_client, m_client->available_screen_rect());
++    auto area = device_pixel_rect_in_css_pixels_ignoring_zoom(*m_client, m_client->available_screen_rect());
++    if (ResourceLoader::anti_fingerprinting_enabled())
++        return anti_fingerprinting_bucketed_screen_area(area);
++    return area;
+ }
+ 
+ CSS::PreferredColorScheme Page::preferred_color_scheme() const
+--- a/Libraries/LibWebCommon/Loader/LoaderConfigSnapshot.h
++++ b/Libraries/LibWebCommon/Loader/LoaderConfigSnapshot.h
+@@ -33,6 +33,8 @@
+     NonnullRefPtr<SharedSiteCompatibilityData const> site_compatibility;
+     Vector<String> preferred_languages;
+     bool enable_global_privacy_control { false };
++    // Whether content reports the uniform Tier A anti-fingerprinting identity. Process-wide, like the rest of this.
++    bool anti_fingerprinting { false };
+     // Whether speculative connections and lookups are made, as for preconnect, dns-prefetch and prefetch links.
+     bool network_prediction_enabled { true };
+ 
+--- a/Libraries/LibWebCommon/Loader/UserAgent.h
++++ b/Libraries/LibWebCommon/Loader/UserAgent.h
+@@ -126,6 +126,12 @@
+ constexpr auto default_platform = NAVIGATOR_PLATFORM_STRING ""sv;
+ constexpr auto default_navigator_compatibility_mode = NavigatorCompatibilityMode::Chrome;
+ 
++// The uniform Tier A anti-fingerprinting identity that every realm reports while the mode is enabled: a frozen
++// Chrome-on-macOS navigator and its pinned English Accept-Language.
++constexpr auto anti_fingerprinting_user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"sv;
++constexpr auto anti_fingerprinting_platform = "MacIntel"sv;
++constexpr auto anti_fingerprinting_accept_language = "en-US,en"sv;
++
+ // The languages a navigator reports, and the Accept-Language header carries, until the user's own list arrives.
+ inline Vector<String> default_preferred_languages()
+ {
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -197,6 +197,11 @@
+         Application::the().global_privacy_control_changed({});
+     }
+ 
++    virtual void anti_fingerprinting_changed() override
++    {
++        Application::the().anti_fingerprinting_changed({});
++    }
++
+     virtual void dns_settings_changed() override
+     {
+         Application::request_server_manager().dns_settings_changed();
+@@ -4649,12 +4654,21 @@
+     update_ui_process_loader_config();
+ }
+ 
++void Application::anti_fingerprinting_changed(Badge<ApplicationSettingsObserver>)
++{
++    update_ui_process_loader_config();
++
++    // Workers take no debug requests; the worker process manager hands the new value to every live worker.
++    WorkerAgentManager::the().update_anti_fingerprinting(m_settings->anti_fingerprinting());
++}
++
+ void Application::update_ui_process_loader_config()
+ {
+     Web::update_loader_config([&](auto& config) {
+         config.user_agent = m_user_agent_string;
+         config.preferred_languages = m_settings->languages();
+         config.enable_global_privacy_control = m_settings->global_privacy_control() == GlobalPrivacyControl::Yes;
++        config.anti_fingerprinting = m_settings->anti_fingerprinting();
+         config.network_prediction_enabled = m_network_prediction_enabled;
+     });
+ }
+--- a/Libraries/LibWebView/Application.h
++++ b/Libraries/LibWebView/Application.h
+@@ -318,6 +318,7 @@
+     void tab_settings_changed(Badge<ApplicationSettingsObserver>);
+     void languages_changed(Badge<ApplicationSettingsObserver>);
+     void global_privacy_control_changed(Badge<ApplicationSettingsObserver>);
++    void anti_fingerprinting_changed(Badge<ApplicationSettingsObserver>);
+ 
+     // The spoofing choices in effect: what every page and worker reports from its navigator.
+     String user_agent_string() const;
+--- a/Libraries/LibWebView/Settings.cpp
++++ b/Libraries/LibWebView/Settings.cpp
+@@ -93,6 +93,7 @@
+ static constexpr auto AUTOPLAY_KEY = "autoplay"sv;
+ 
+ static constexpr auto GLOBAL_PRIVACY_CONTROL_KEY = "globalPrivacyControl"sv;
++static constexpr auto ANTI_FINGERPRINTING_KEY = "antiFingerprinting"sv;
+ static constexpr auto CRASH_REPORT_SENDING_KEY = "crashReportSending"sv;
+ 
+ static constexpr auto BACKGROUND_NETWORKING_KEY = "backgroundNetworking"sv;
+@@ -604,6 +605,9 @@
+     if (auto global_privacy_control = json.get_bool(GLOBAL_PRIVACY_CONTROL_KEY); global_privacy_control.has_value())
+         m_global_privacy_control = *global_privacy_control ? GlobalPrivacyControl::Yes : GlobalPrivacyControl::No;
+ 
++    if (auto anti_fingerprinting = json.get_bool(ANTI_FINGERPRINTING_KEY); anti_fingerprinting.has_value())
++        m_anti_fingerprinting = *anti_fingerprinting;
++
+     if (auto crash_report_sending = json.get_string(CRASH_REPORT_SENDING_KEY); crash_report_sending.has_value())
+         m_crash_report_sending = crash_report_sending_from_string(*crash_report_sending);
+ 
+@@ -722,6 +726,7 @@
+     auto search_engine_settings_changed = changed(SEARCH_ENGINE_KEY);
+     auto autoplay_settings_changed = changed(AUTOPLAY_KEY);
+     auto global_privacy_control_changed = changed(GLOBAL_PRIVACY_CONTROL_KEY);
++    auto anti_fingerprinting_changed = changed(ANTI_FINGERPRINTING_KEY);
+     auto crash_report_sending_changed = changed(CRASH_REPORT_SENDING_KEY);
+     auto dns_settings_changed = changed(DNS_SETTINGS_KEY);
+     auto background_networking_settings_changed = changed(BACKGROUND_NETWORKING_KEY);
+@@ -756,6 +761,8 @@
+             observer.permission_settings_changed(name);
+         if (global_privacy_control_changed)
+             observer.global_privacy_control_changed();
++        if (anti_fingerprinting_changed)
++            observer.anti_fingerprinting_changed();
+         if (crash_report_sending_changed)
+             observer.crash_report_sending_changed();
+         if (dns_settings_changed)
+@@ -1019,6 +1026,7 @@
+     }
+ 
+     settings.set(GLOBAL_PRIVACY_CONTROL_KEY, m_global_privacy_control == GlobalPrivacyControl::Yes);
++    settings.set(ANTI_FINGERPRINTING_KEY, m_anti_fingerprinting);
+     settings.set(CRASH_REPORT_SENDING_KEY, crash_report_sending_to_string(m_crash_report_sending));
+ 
+     JsonObject background_network_features;
+@@ -1731,6 +1739,18 @@
+         observer.global_privacy_control_changed();
+ }
+ 
++void Settings::set_anti_fingerprinting(bool anti_fingerprinting)
++{
++    if (m_anti_fingerprinting == anti_fingerprinting)
++        return;
++
++    m_anti_fingerprinting = anti_fingerprinting;
++    persist_settings();
++
++    for (auto& observer : m_observers)
++        observer.anti_fingerprinting_changed();
++}
++
+ void Settings::set_crash_report_sending(CrashReportSending crash_report_sending)
+ {
+     m_crash_report_sending = crash_report_sending;
+--- a/Libraries/LibWebView/Settings.h
++++ b/Libraries/LibWebView/Settings.h
+@@ -232,6 +232,7 @@
+     virtual void autoplay_settings_changed() { }
+     virtual void permission_settings_changed(Web::Permissions::PermissionName) { }
+     virtual void global_privacy_control_changed() { }
++    virtual void anti_fingerprinting_changed() { }
+     virtual void crash_report_sending_changed() { }
+     virtual void dns_settings_changed() { }
+     virtual void config_variable_changed(ConfigVariableID) { }
+@@ -266,6 +267,7 @@
+     HashMap<Web::Permissions::PermissionName, PermissionPolicy> m_permission_policies;
+ 
+     GlobalPrivacyControl m_global_privacy_control { GlobalPrivacyControl::No };
++    bool m_anti_fingerprinting { false };
+     CrashReportSending m_crash_report_sending { CrashReportSending::AskMe };
+ 
+     bool m_background_networking_enabled { true };
+@@ -401,6 +403,9 @@
+     GlobalPrivacyControl global_privacy_control() const { return m_global_privacy_control; }
+     void set_global_privacy_control(GlobalPrivacyControl);
+ 
++    bool anti_fingerprinting() const { return m_anti_fingerprinting; }
++    void set_anti_fingerprinting(bool);
++
+     CrashReportSending crash_report_sending() const { return m_crash_report_sending; }
+     void set_crash_report_sending(CrashReportSending);
+ 
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -2440,6 +2440,11 @@
+     page.async_set_enable_global_privacy_control(Application::settings().global_privacy_control() == GlobalPrivacyControl::Yes);
+ }
+ 
++static void send_anti_fingerprinting(WebContentPage const& page)
++{
++    page.async_set_anti_fingerprinting(Application::settings().anti_fingerprinting());
++}
++
+ static void send_network_prediction_enabled(WebContentPage const& page)
+ {
+     page.async_set_network_prediction_enabled(Application::the().network_prediction_enabled());
+@@ -2472,6 +2477,7 @@
+     send_browsing_behavior(page);
+     send_autoplay_settings(page);
+     send_global_privacy_control(page);
++    send_anti_fingerprinting(page);
+     send_network_prediction_enabled(page);
+     send_offers_to_trust_certificates(page);
+     auto* spell_checker = Application::the().spell_checker();
+@@ -6036,6 +6042,11 @@
+     traversable().for_each_hosting_page(send_global_privacy_control);
+ }
+ 
++void ViewImplementation::anti_fingerprinting_changed()
++{
++    traversable().for_each_hosting_page(send_anti_fingerprinting);
++}
++
+ void ViewImplementation::network_prediction_changed()
+ {
+     traversable().for_each_hosting_page(send_network_prediction_enabled);
+--- a/Libraries/LibWebView/ViewImplementation.h
++++ b/Libraries/LibWebView/ViewImplementation.h
+@@ -1118,6 +1118,7 @@
+     virtual void autoplay_settings_changed() override;
+     virtual void permission_settings_changed(Web::Permissions::PermissionName name) override;
+     virtual void global_privacy_control_changed() override;
++    virtual void anti_fingerprinting_changed() override;
+     virtual void config_variable_changed(ConfigVariableID) override;
+ 
+     void send_context_menu_request(ContextMenuRequest, Gfx::IntPoint content_position, Optional<String> const& selected_text = {}, Optional<Web::PageId> selection_page = {});
+--- a/Libraries/LibWebView/WebUI/SettingsUI.cpp
++++ b/Libraries/LibWebView/WebUI/SettingsUI.cpp
+@@ -207,6 +207,9 @@
+     register_interface("setGlobalPrivacyControl"sv, [this](auto const& data) {
+         set_global_privacy_control(data);
+     });
++    register_interface("setAntiFingerprinting"sv, [this](auto const& data) {
++        set_anti_fingerprinting(data);
++    });
+     register_interface("setCrashReportSending"sv, [this](auto const& data) {
+         set_crash_report_sending(data);
+     });
+@@ -753,6 +756,14 @@
+     Application::settings().set_global_privacy_control(global_privacy_control.as_bool() ? GlobalPrivacyControl::Yes : GlobalPrivacyControl::No);
+ }
+ 
++void SettingsUI::set_anti_fingerprinting(JsonValue const& anti_fingerprinting)
++{
++    if (!anti_fingerprinting.is_bool())
++        return;
++
++    Application::settings().set_anti_fingerprinting(anti_fingerprinting.as_bool());
++}
++
+ void SettingsUI::load_passkeys()
+ {
+     // NB: The user opened the settings to see the passkeys, so the platform can ask them to open what keeps them.
+--- a/Libraries/LibWebView/WebUI/SettingsUI.h
++++ b/Libraries/LibWebView/WebUI/SettingsUI.h
+@@ -56,6 +56,7 @@
+     virtual void search_engine_settings_changed() override { broadcast_settings_change(); }
+     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
+     virtual void global_privacy_control_changed() override { broadcast_settings_change(); }
++    virtual void anti_fingerprinting_changed() override { broadcast_settings_change(); }
+     virtual void crash_report_sending_changed() override { broadcast_settings_change(); }
+     virtual void crash_reports_changed() override;
+     virtual void dns_settings_changed() override { broadcast_settings_change(); }
+@@ -100,6 +101,7 @@
+     void estimate_browsing_data_sizes(JsonValue const&);
+     void clear_browsing_data(JsonValue const&);
+     void set_global_privacy_control(JsonValue const&);
++    void set_anti_fingerprinting(JsonValue const&);
+     void load_passkeys();
+     void send_passkeys();
+     void remove_passkey(JsonValue const&);
+--- a/Libraries/LibWebView/WorkerAgentManager.cpp
++++ b/Libraries/LibWebView/WorkerAgentManager.cpp
+@@ -290,6 +290,7 @@
+     client->async_set_user_agent(Application::the().user_agent_string());
+     client->async_set_navigator_compatibility_mode(Application::the().navigator_compatibility_mode());
+     client->async_set_preferred_languages(Application::settings().languages());
++    client->async_set_anti_fingerprinting(Application::settings().anti_fingerprinting());
+ 
+     m_clients.append(client);
+     return client;
+@@ -519,6 +520,14 @@
+         return IterationDecision::Continue;
+     });
+ }
++
++void WorkerAgentManager::update_anti_fingerprinting(bool enabled)
++{
++    for_each_client_with_inside_settings([&](WebWorkerClient& client, auto const&) {
++        client.async_set_anti_fingerprinting(enabled);
++        return IterationDecision::Continue;
++    });
++}
+ 
+ void WorkerAgentManager::update_preferred_languages(Vector<String> const& preferred_languages)
+ {
+--- a/Libraries/LibWebView/WorkerAgentManager.h
++++ b/Libraries/LibWebView/WorkerAgentManager.h
+@@ -79,6 +79,7 @@
+     void update_user_agent(String const&);
+     void update_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
+     void update_preferred_languages(Vector<String> const&);
++    void update_anti_fingerprinting(bool enabled);
+     void notify_compositor_process_reconnected(u64 compositor_generation);
+ 
+     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -3749,6 +3749,11 @@
+     Web::update_loader_config([&](auto& config) { config.enable_global_privacy_control = enable; });
+ }
+ 
++void ConnectionFromClient::set_anti_fingerprinting(Web::PageId, bool enabled)
++{
++    Web::ResourceLoader::set_anti_fingerprinting_enabled(enabled);
++}
++
+ void ConnectionFromClient::set_network_prediction_enabled(Web::PageId, bool enabled)
+ {
+     Web::update_loader_config([&](auto& config) { config.network_prediction_enabled = enabled; });
+@@ -4284,6 +4289,10 @@
+ 
+ void ConnectionFromClient::system_time_zone_changed()
+ {
++    // Tier A pins this process to UTC, so the host's new zone must not replace it.
++    if (Web::ResourceLoader::anti_fingerprinting_enabled())
++        return;
++
+     Web::Bindings::clear_javascript_system_time_zone_cache();
+     Unicode::clear_system_time_zone_cache();
+ }
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -283,6 +283,7 @@
+     virtual void set_preferred_languages(Web::PageId page_id, Vector<String>) override;
+     virtual void set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior) override;
+     virtual void set_enable_global_privacy_control(Web::PageId page_id, bool) override;
++    virtual void set_anti_fingerprinting(Web::PageId page_id, bool) override;
+     virtual void set_network_prediction_enabled(Web::PageId page_id, bool) override;
+     virtual void set_spell_checking_available(Web::PageId page_id, bool available) override;
+     virtual void set_writing_suggestions_available(Web::PageId page_id, bool available) override;
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -299,6 +299,7 @@
+     set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages) =|
+     set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior) =|
+     set_enable_global_privacy_control(Web::PageId page_id, bool enable) =|
++    set_anti_fingerprinting(Web::PageId page_id, bool enabled) =|
+     set_network_prediction_enabled(Web::PageId page_id, bool enabled) =|
+     set_spell_checking_available(Web::PageId page_id, bool available) =|
+     set_writing_suggestions_available(Web::PageId page_id, bool available) =|
+--- a/Services/WebContent/WebWorkerServer.ipc
++++ b/Services/WebContent/WebWorkerServer.ipc
+@@ -25,6 +25,7 @@
+     set_user_agent(String user_agent) =|
+     set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode) =|
+     set_preferred_languages(Vector<String> preferred_languages) =|
++    set_anti_fingerprinting(bool enabled) =|
+     indexed_db_events(u64 client_id, ByteBuffer events) =|
+ 
+     start_worker(URL::URL url,
+--- a/Services/WebContent/Worker/ConnectionFromClient.cpp
++++ b/Services/WebContent/Worker/ConnectionFromClient.cpp
+@@ -182,6 +182,11 @@
+     Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+ }
+ 
++void ConnectionFromClient::set_anti_fingerprinting(bool enabled)
++{
++    Web::ResourceLoader::set_anti_fingerprinting_enabled(enabled);
++}
++
+ void ConnectionFromClient::close_worker()
+ {
+     m_was_told_to_close = true;
+--- a/Services/WebContent/Worker/ConnectionFromClient.h
++++ b/Services/WebContent/Worker/ConnectionFromClient.h
+@@ -84,6 +84,7 @@
+     virtual void set_user_agent(String user_agent) override;
+     virtual void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode) override;
+     virtual void set_preferred_languages(Vector<String> preferred_languages) override;
++    virtual void set_anti_fingerprinting(bool enabled) override;
+     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
+ 
+     virtual Optional<u64> connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const&) override;
+--- a/Tests/LibWebView/CMakeLists.txt
++++ b/Tests/LibWebView/CMakeLists.txt
+@@ -2,6 +2,9 @@
+ 
+ if (BUILD_TESTING AND NOT WIN32)
+     if (APPLE OR LINUX)
++        ladybird_python_test(test-anti-fingerprinting-behaviours.py ARGS $<TARGET_FILE:ladybird>)
++        ladybird_python_test(test-anti-fingerprinting-settings.py ARGS $<TARGET_FILE:WebDriver>)
++        ladybird_python_test(test-anti-fingerprinting-http-ua.py ARGS $<TARGET_FILE:ladybird>)
+         ladybird_python_test(test-devtools-catch-up-layout.py ARGS $<TARGET_FILE:ladybird>)
+         ladybird_python_test(test-devtools-client-follows-the-tab.py ARGS $<TARGET_FILE:ladybird>)
+         ladybird_python_test(test-devtools-network-events.py ARGS $<TARGET_FILE:ladybird>)
+@@ -87,6 +90,7 @@
+ 
+ set(TEST_SOURCES
+     TestAccessibilityTreeManager.cpp
++    TestAntiFingerprintingSettings.cpp
+     TestAudioServerActivity.cpp
+     TestAuthenticationStore.cpp
+     TestAutocompleteMuxer.cpp
+--- /dev/null
++++ b/Tests/LibWebView/TestAntiFingerprintingSettings.cpp
+@@ -0,0 +1,188 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <AK/JsonObject.h>
++#include <AK/LexicalPath.h>
++#include <LibCore/File.h>
++#include <LibCore/StandardPaths.h>
++#include <LibCore/System.h>
++#include <LibFileSystem/FileSystem.h>
++#include <LibTest/TestCase.h>
++#include <LibWebView/Settings.h>
++
++static ByteString anti_fingerprinting_settings_path()
++{
++    return LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("test-anti-fingerprinting-settings-{}.json", Core::System::getpid())).string();
++}
++
++static void remove_anti_fingerprinting_settings_file()
++{
++    if (FileSystem::exists(anti_fingerprinting_settings_path()))
++        MUST(FileSystem::remove(anti_fingerprinting_settings_path(), FileSystem::RecursionMode::Disallowed));
++}
++
++static void write_anti_fingerprinting_settings_file(StringView contents)
++{
++    auto file = MUST(Core::File::open(anti_fingerprinting_settings_path(), Core::File::OpenMode::Write));
++    MUST(file->write_until_depleted(contents.bytes()));
++}
++
++static JsonObject anti_fingerprinting_serialized(WebView::Settings const& settings)
++{
++    return settings.serialize_json().as_object();
++}
++
++TEST_CASE(anti_fingerprinting_is_off_by_default_and_serializes_as_boolean_false)
++{
++    remove_anti_fingerprinting_settings_file();
++
++    auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++    EXPECT(!settings.anti_fingerprinting());
++
++    auto saved = anti_fingerprinting_serialized(settings);
++    auto value = saved.get("antiFingerprinting"sv);
++    EXPECT(value.has_value());
++    EXPECT(value.has_value() && value->is_bool());
++    EXPECT(value.has_value() && !value->get_bool().value_or(true));
++
++    remove_anti_fingerprinting_settings_file();
++}
++
++TEST_CASE(anti_fingerprinting_round_trips_true_and_false_through_the_settings_file)
++{
++    remove_anti_fingerprinting_settings_file();
++
++    {
++        auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++        settings.set_anti_fingerprinting(true);
++        EXPECT(settings.anti_fingerprinting());
++
++        auto saved = anti_fingerprinting_serialized(settings);
++        auto value = saved.get("antiFingerprinting"sv);
++        EXPECT(value.has_value());
++        EXPECT(value.has_value() && value->is_bool());
++        EXPECT(value.has_value() && value->get_bool().value_or(false));
++    }
++
++    {
++        auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++        EXPECT(settings.anti_fingerprinting());
++
++        auto saved = anti_fingerprinting_serialized(settings);
++        auto value = saved.get("antiFingerprinting"sv);
++        EXPECT(value.has_value() && value->is_bool());
++        EXPECT(value.has_value() && value->get_bool().value_or(false));
++
++        settings.set_anti_fingerprinting(false);
++        EXPECT(!settings.anti_fingerprinting());
++    }
++
++    {
++        auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++        EXPECT(!settings.anti_fingerprinting());
++
++        auto saved = anti_fingerprinting_serialized(settings);
++        auto value = saved.get("antiFingerprinting"sv);
++        EXPECT(value.has_value());
++        EXPECT(value.has_value() && value->is_bool());
++        EXPECT(value.has_value() && !value->get_bool().value_or(true));
++    }
++
++    remove_anti_fingerprinting_settings_file();
++}
++
++TEST_CASE(anti_fingerprinting_saved_file_value_is_read_at_startup)
++{
++    remove_anti_fingerprinting_settings_file();
++    write_anti_fingerprinting_settings_file(R"({"antiFingerprinting":true})"sv);
++
++    auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++    EXPECT(settings.anti_fingerprinting());
++
++    remove_anti_fingerprinting_settings_file();
++}
++
++TEST_CASE(anti_fingerprinting_ignores_non_boolean_saved_values)
++{
++    for (auto const& contents : {
++             R"({"antiFingerprinting":"true"})"sv,
++             R"({"antiFingerprinting":"yes"})"sv,
++             R"({"antiFingerprinting":1})"sv,
++             R"({"antiFingerprinting":[]})"sv,
++             R"({"antiFingerprinting":{}})"sv,
++             R"({"antiFingerprinting":null})"sv,
++         }) {
++        remove_anti_fingerprinting_settings_file();
++        write_anti_fingerprinting_settings_file(contents);
++
++        auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++        EXPECT(!settings.anti_fingerprinting());
++
++        auto saved = anti_fingerprinting_serialized(settings);
++        auto value = saved.get("antiFingerprinting"sv);
++        EXPECT(value.has_value());
++        EXPECT(value.has_value() && value->is_bool());
++        EXPECT(value.has_value() && !value->get_bool().value_or(true));
++    }
++
++    remove_anti_fingerprinting_settings_file();
++}
++
++TEST_CASE(anti_fingerprinting_ignores_non_boolean_json_from_the_other_process_copy)
++{
++    for (auto const& contents : {
++             R"({"antiFingerprinting":"true"})"sv,
++             R"({"antiFingerprinting":1})"sv,
++             R"({"antiFingerprinting":[]})"sv,
++             R"({"antiFingerprinting":{}})"sv,
++             R"({"antiFingerprinting":null})"sv,
++         }) {
++        auto settings = WebView::Settings::create_from_json(MUST(JsonValue::from_string(contents)));
++        EXPECT(!settings.anti_fingerprinting());
++    }
++}
++
++TEST_CASE(anti_fingerprinting_changes_arrive_through_replace_with_json)
++{
++    auto settings = WebView::Settings::create_from_json(MUST(JsonValue::from_string(R"({"antiFingerprinting":true})"sv)));
++    EXPECT(settings.anti_fingerprinting());
++
++    settings.replace_with_json(MUST(JsonValue::from_string(R"({"antiFingerprinting":false})"sv)), WebView::Settings::PersistChange::No);
++    EXPECT(!settings.anti_fingerprinting());
++
++    settings.replace_with_json(MUST(JsonValue::from_string(R"({"antiFingerprinting":true})"sv)), WebView::Settings::PersistChange::No);
++    EXPECT(settings.anti_fingerprinting());
++
++    auto saved = anti_fingerprinting_serialized(settings);
++    auto value = saved.get("antiFingerprinting"sv);
++    EXPECT(value.has_value());
++    EXPECT(value.has_value() && value->is_bool());
++    EXPECT(value.has_value() && value->get_bool().value_or(false));
++}
++
++TEST_CASE(anti_fingerprinting_observer_is_notified_only_when_the_value_changes)
++{
++    remove_anti_fingerprinting_settings_file();
++
++    auto settings = WebView::Settings::create(anti_fingerprinting_settings_path());
++    struct Observer : WebView::SettingsObserver {
++        explicit Observer(WebView::Settings& settings)
++            : SettingsObserver(settings)
++        {
++        }
++        virtual void anti_fingerprinting_changed() override { ++changes; }
++        size_t changes { 0 };
++    } observer(settings);
++
++    settings.set_anti_fingerprinting(true);
++    EXPECT_EQ(observer.changes, 1u);
++    settings.set_anti_fingerprinting(true);
++    EXPECT_EQ(observer.changes, 1u);
++    settings.set_anti_fingerprinting(false);
++    EXPECT_EQ(observer.changes, 2u);
++
++    remove_anti_fingerprinting_settings_file();
++}
+--- /dev/null
++++ b/Tests/LibWebView/test-anti-fingerprinting-behaviours.py
+@@ -0,0 +1,1060 @@
++#!/usr/bin/env python3
++#
++# Copyright (c) 2026-present, the Ladybird developers.
++#
++# SPDX-License-Identifier: BSD-2-Clause
++"""Contract tests for the Tier A anti-fingerprinting mode's JS and HTTP observables.
++
++See CONTRACT.md. Only the public ``ladybird`` binary is driven (never test mode, never
++``~/.config/Ladybird``). Each test launches the browser with ``--headless=manual
++--profile-path=<temp> --devtools=0`` and reads values through the DevTools console actor.
++
++Run with the browser binary as an argument, or set LADYBIRD_BINARY:
++
++    python3 test-anti-fingerprinting-behaviours.py Build/release/bin/ladybird
++"""
++
++import argparse
++import http.server
++import json
++import os
++import runpy
++import shutil
++import signal
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import unittest
++
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++HERE = Path(__file__).resolve().parent
++
++devtools_helpers = runpy.run_path(str(HERE / "test-devtools-client-follows-the-tab.py"))
++webdriver_helpers = runpy.run_path(str(HERE / "test-webdriver-delete-session.py"))
++
++LocalHTTPServer = webdriver_helpers["LocalHTTPServer"]
++DevToolsClient = devtools_helpers["DevToolsClient"]
++wait_for_page = devtools_helpers["wait_for_page"]
++
++LADYBIRD = os.environ.get("LADYBIRD_BINARY") or str(ROOT / "Build/release/bin/ladybird")
++
++LAUNCH_TIMEOUT_SECONDS = 20
++EVALUATION_TIMEOUT_SECONDS = 15
++POLL_TIMEOUT_SECONDS = 20
++STOP_TIMEOUT_SECONDS = 5
++
++FROZEN_UA = (
++    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
++    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
++)
++FROZEN_APP_VERSION = (
++    "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
++    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
++)
++BASELINE_LINUX_UA_PREFIX = "Mozilla/5.0 (X11; Linux x86_64) Ladybird/"
++FIREFOX_PRESET_UA_PREFIX = "Mozilla/5.0 (X11; Linux x86_64; rv:"
++EXPECTED_ENABLED_CPU = min(os.cpu_count() or 1, 4)
++
++
++def terminate(process):
++    """Terminate the whole process group that launch() created, leaving no helpers behind."""
++    if process.poll() is not None:
++        return
++    try:
++        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
++    except ProcessLookupError:
++        return
++    try:
++        process.wait(timeout=STOP_TIMEOUT_SECONDS)
++    except subprocess.TimeoutExpired:
++        try:
++            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++        process.wait(timeout=STOP_TIMEOUT_SECONDS)
++
++
++class LineCapture:
++    """Drains a child's stderr so it neither blocks nor floods, and answers waiting questions."""
++
++    def __init__(self, stream):
++        self.stream = stream
++        self.lines = []
++        self.lock = threading.Lock()
++        threading.Thread(target=self._drain, daemon=True).start()
++
++    def _drain(self):
++        try:
++            for raw in iter(self.stream.readline, b""):
++                with self.lock:
++                    self.lines.append(raw.decode(errors="replace").rstrip("\n"))
++        except (OSError, ValueError):
++            pass
++
++    def snapshot(self):
++        with self.lock:
++            return list(self.lines)
++
++    def wait_for_line(self, prefix, process, timeout=LAUNCH_TIMEOUT_SECONDS):
++        deadline = time.monotonic() + timeout
++        while time.monotonic() < deadline:
++            for line in self.snapshot():
++                if line.startswith(prefix):
++                    return line[len(prefix) :]
++            if process.poll() is not None:
++                tail = self.snapshot()[-8:]
++                raise AssertionError(f"Browser exited with status {process.returncode}: {tail}")
++            time.sleep(0.05)
++        tail = self.snapshot()[-8:]
++        raise AssertionError(f"Timed out waiting for {prefix!r}: {tail}")
++
++
++def wait_until(description, condition, timeout=POLL_TIMEOUT_SECONDS, tolerate_errors=False):
++    deadline = time.monotonic() + timeout
++    last_error = None
++    while time.monotonic() < deadline:
++        try:
++            if condition():
++                return
++        except Exception as error:
++            if not tolerate_errors:
++                raise
++            last_error = error
++        time.sleep(0.05)
++    raise AssertionError(f"Timed out waiting until {description} (last error: {last_error!r})")
++
++
++class TempProfile:
++    def __init__(self, settings=None, raw=None):
++        self._temporary = tempfile.TemporaryDirectory(prefix="ladybird-anti-fingerprinting-")
++        self.root = Path(self._temporary.name) / "profile"
++        (self.root / "config").mkdir(parents=True)
++        if raw is not None:
++            self.write_raw(raw)
++        elif settings is not None:
++            self.write_settings(settings)
++
++    @property
++    def config_file(self):
++        return self.root / "config" / "Settings.json"
++
++    def write_settings(self, settings):
++        self.config_file.write_text(json.dumps(settings))
++
++    def write_raw(self, raw):
++        self.config_file.write_text(raw)
++
++    def read_settings(self):
++        return json.loads(self.config_file.read_text())
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *_):
++        self._temporary.cleanup()
++
++
++class Browser:
++    """A headless ladybird with a live DevTools console on the page that loaded."""
++
++    def __init__(self, profile, url, title, extra_args=(), wait_url=None, wait_title=None):
++        self.url = url
++        self.title = title
++        command = [
++            LADYBIRD,
++            "--headless=manual",
++            f"--profile-path={profile}",
++            "--devtools=0",
++            *extra_args,
++            url,
++        ]
++        self.process = subprocess.Popen(command, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
++        self.output = LineCapture(self.process.stderr)
++        self.client = None
++        try:
++            port_text = self.output.wait_for_line("DevTools server listening on port ", self.process)
++            self.client = DevToolsClient(int(port_text))
++            self.client.socket.settimeout(EVALUATION_TIMEOUT_SECONDS)
++            wait_for_page(self.client, wait_url or url, wait_title or self.title)
++            self.client.watch_frame_targets()
++        except BaseException:
++            self.close()
++            raise
++
++    def evaluate(self, script):
++        return self.client.evaluate(script)
++
++    def evaluate_json(self, script):
++        result = self.client.evaluate(script)
++        if isinstance(result, str):
++            return json.loads(result)
++        return result
++
++    def close(self):
++        try:
++            if self.client is not None:
++                self.client.close()
++        finally:
++            terminate(self.process)
++            try:
++                self.process.stderr.close()
++            except OSError:
++                pass
++
++
++WORKER_JS = r"""
++function snapshot() {
++    return {
++        kind: 'worker',
++        userAgent: navigator.userAgent,
++        platform: navigator.platform,
++        hardwareConcurrency: navigator.hardwareConcurrency,
++        language: navigator.language,
++        languages: Array.from(navigator.languages),
++        offsets: [
++            new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
++            new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
++        ],
++        intlTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++        utcLocalMatches: (() => {
++            const date = new Date('2026-07-15T12:34:56Z');
++            return date.getFullYear() === date.getUTCFullYear()
++                && date.getMonth() === date.getUTCMonth()
++                && date.getDate() === date.getUTCDate()
++                && date.getHours() === date.getUTCHours()
++                && date.getMinutes() === date.getUTCMinutes();
++        })(),
++    };
++}
++self.onmessage = () => self.postMessage(snapshot());
++self.postMessage(snapshot());
++fetch('/worker-fetch').then(response => response.text()).catch(() => { });
++"""
++
++CHILD_HTML = r"""<!doctype html>
++<title>/child</title>
++<script>
++function snapshot() {
++    return {
++        kind: 'child',
++        userAgent: navigator.userAgent,
++        platform: navigator.platform,
++        vendor: navigator.vendor,
++        productSub: navigator.productSub,
++        appVersion: navigator.appVersion,
++        hardwareConcurrency: navigator.hardwareConcurrency,
++        language: navigator.language,
++        languages: Array.from(navigator.languages),
++        offsets: [
++            new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
++            new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
++        ],
++        intlTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++        screen: {
++            width: screen.width,
++            height: screen.height,
++            availWidth: screen.availWidth,
++            availHeight: screen.availHeight,
++        },
++    };
++}
++self.onmessage = () => parent.postMessage(snapshot(), '*');
++parent.postMessage(snapshot(), '*');
++</script>
++"""
++
++PAGE_HTML = r"""<!doctype html>
++<title>{{TITLE}}</title>
++<body>
++<script src="/sub.js"></script>
++<script>
++window.__documentId = String(Math.random());
++window.messages = [];
++window.workerMessages = [];
++window.fetchResult = null;
++addEventListener('message', event => window.messages.push(event.data));
++window.worker = new Worker('/worker.js');
++window.worker.onmessage = event => window.workerMessages.push(event.data);
++fetch('/fetch').then(response => response.text()).then(text => { window.fetchResult = text; })
++    .catch(error => { window.fetchResult = 'ERR ' + error; });
++const frame = document.createElement('iframe');
++frame.src = 'http://{{FRAME_HOST}}:{{PORT}}/child';
++document.body.appendChild(frame);
++window.requestChildReport = () => frame.contentWindow.postMessage('report', '*');
++window.requestWorkerReport = () => window.worker.postMessage('report');
++</script>
++</body>
++"""
++
++COMPAT_PAGE_HTML = r"""<!doctype html>
++<title>/compat-page</title>
++<body>
++<script src="/sub.js"></script>
++<script>
++window.__documentId = String(Math.random());
++window.messages = [];
++window.workerMessages = [];
++window.fetchResult = null;
++addEventListener('message', event => window.messages.push(event.data));
++fetch('/fetch').then(response => response.text()).then(text => { window.fetchResult = text; })
++    .catch(error => { window.fetchResult = 'ERR ' + error; });
++const frame = document.createElement('iframe');
++frame.src = 'http://{{FRAME_HOST}}:{{PORT}}/child';
++document.body.appendChild(frame);
++window.requestChildReport = () => frame.contentWindow.postMessage('report', '*');
++</script>
++</body>
++"""
++
++BOOTSTRAP_GECKO_HTML = r"""<!doctype html>
++<title>/bootstrap-gecko</title>
++<script>
++internals.setNavigatorCompatibilityMode('gecko');
++setTimeout(() => { location.href = '{{NEXT_URL}}'; }, 0);
++</script>
++"""
++
++PAGE_SNAPSHOT_JS = r'''JSON.stringify((() => {
++    const mq = query => matchMedia(query).matches;
++    const canvas = document.createElement('canvas');
++    canvas.width = 32;
++    canvas.height = 32;
++    const ctx = canvas.getContext('2d');
++    let canvasHash = null;
++    if (ctx) {
++        const gradient = ctx.createLinearGradient(0, 0, 32, 32);
++        gradient.addColorStop(0, '#123456');
++        gradient.addColorStop(1, '#abcdef');
++        ctx.fillStyle = gradient;
++        ctx.fillRect(0, 0, 32, 32);
++        const data = ctx.getImageData(0, 0, 32, 32).data;
++        let sum = 0;
++        for (let index = 0; index < data.length; index++) sum = (sum * 31 + data[index]) >>> 0;
++        canvasHash = sum;
++    }
++    let webgl = null;
++    const glCanvas = document.createElement('canvas');
++    const gl = glCanvas.getContext('webgl') || glCanvas.getContext('experimental-webgl');
++    if (gl) {
++        const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
++        const pixel = new Uint8Array(4);
++        gl.clearColor(0.25, 0.5, 0.75, 1);
++        gl.clear(gl.COLOR_BUFFER_BIT);
++        gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++        webgl = {
++            vendor: gl.getParameter(gl.VENDOR),
++            renderer: gl.getParameter(gl.RENDERER),
++            version: gl.getParameter(gl.VERSION),
++            debugExtension: String(debugInfo),
++            maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE),
++            readPixel: Array.from(pixel),
++        };
++    }
++    const utcDate = new Date('2026-07-15T12:34:56Z');
++    const screenWidth = screen.width;
++    const screenHeight = screen.height;
++    return {
++        userAgent: navigator.userAgent,
++        platform: navigator.platform,
++        vendor: navigator.vendor,
++        productSub: navigator.productSub,
++        appVersion: navigator.appVersion,
++        hardwareConcurrency: navigator.hardwareConcurrency,
++        language: navigator.language,
++        languages: Array.from(navigator.languages),
++        deviceMemory: navigator.deviceMemory ?? null,
++        offsets: [
++            new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
++            new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
++        ],
++        intlTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++        utcLocalMatches: utcDate.getFullYear() === utcDate.getUTCFullYear()
++            && utcDate.getMonth() === utcDate.getUTCMonth()
++            && utcDate.getDate() === utcDate.getUTCDate()
++            && utcDate.getHours() === utcDate.getUTCHours()
++            && utcDate.getMinutes() === utcDate.getUTCMinutes(),
++        screen: {
++            width: screen.width,
++            height: screen.height,
++            availWidth: screen.availWidth,
++            availHeight: screen.availHeight,
++            colorDepth: screen.colorDepth,
++            pixelDepth: screen.pixelDepth,
++            availLeft: screen.availLeft ?? null,
++            availTop: screen.availTop ?? null,
++            isExtended: screen.isExtended ?? null,
++            hasIsExtended: 'isExtended' in screen,
++            hasDevicePixelRatio: 'devicePixelRatio' in screen,
++            devicePixelRatio: screen.devicePixelRatio ?? null,
++        },
++        windowDevicePixelRatio: window.devicePixelRatio,
++        innerWidth: window.innerWidth,
++        innerHeight: window.innerHeight,
++        clientWidth: document.documentElement.clientWidth,
++        clientHeight: document.documentElement.clientHeight,
++        media: {
++            deviceWidthExact: mq('(device-width: ' + screenWidth + 'px)'),
++            deviceWidthRange: mq('(min-device-width: ' + screenWidth + 'px) and (max-device-width: ' + screenWidth + 'px)'),
++            deviceHeightExact: mq('(device-height: ' + screenHeight + 'px)'),
++            deviceWidth1800: mq('(device-width: 1800px)'),
++            deviceWidth1920: mq('(device-width: 1920px)'),
++            deviceHeight1000: mq('(device-height: 1000px)'),
++            deviceHeight1080: mq('(device-height: 1080px)'),
++            viewportWidthRange: mq('(min-width: ' + window.innerWidth + 'px) and (max-width: ' + window.innerWidth + 'px)'),
++            viewportHeightRange: mq('(min-height: ' + window.innerHeight + 'px) and (max-height: ' + window.innerHeight + 'px)'),
++        },
++        canvasHash: canvasHash,
++        webgl: webgl,
++        fetchResult: window.fetchResult,
++        workerMessages: Array.from(window.workerMessages),
++        childMessages: Array.from(window.messages),
++    };
++})())'''
++
++
++class FixtureHandler(http.server.BaseHTTPRequestHandler):
++    def respond(self, content_type, body):
++        self.send_response(200)
++        self.send_header("Content-Type", content_type)
++        self.send_header("Cache-Control", "no-store")
++        self.end_headers()
++        self.wfile.write(body if isinstance(body, bytes) else body.encode())
++
++    def do_GET(self):
++        server = self.server
++        if self.path == "/favicon.ico":
++            self.send_error(404)
++            return
++        with server.lock:
++            server.observed.append(
++                {
++                    "path": self.path,
++                    "host": self.headers.get("Host"),
++                    "accept_language": self.headers.get("Accept-Language"),
++                }
++            )
++            server.hits[self.path] = server.hits.get(self.path, 0) + 1
++
++        port = server.server_port
++        if self.path == "/sub.js":
++            return self.respond("application/javascript", "window.subLoaded = true;")
++        if self.path == "/worker.js":
++            return self.respond("application/javascript", WORKER_JS)
++        if self.path in ("/fetch", "/worker-fetch"):
++            return self.respond("text/plain", "ok")
++        if self.path == "/child":
++            return self.respond("text/html", CHILD_HTML)
++        if self.path in ("/page", "/page2"):
++            frame_host = "localhost" if self.path == "/page" else "127.0.0.1"
++            body = (
++                PAGE_HTML.replace("{{TITLE}}", self.path)
++                .replace("{{FRAME_HOST}}", frame_host)
++                .replace("{{PORT}}", str(port))
++            )
++            return self.respond("text/html", body)
++        if self.path == "/compat-page":
++            body = (
++                COMPAT_PAGE_HTML.replace("{{FRAME_HOST}}", "localhost")
++                .replace("{{PORT}}", str(port))
++            )
++            return self.respond("text/html", body)
++        if self.path in ("/bootstrap-gecko", "/bootstrap-webkit"):
++            mode = self.path.rsplit("-", 1)[1]
++            next_url = f"http://127.0.0.1:{port}/compat-page"
++            body = BOOTSTRAP_GECKO_HTML.replace("{{NEXT_URL}}", next_url).replace("'gecko'", f"'{mode}'")
++            return self.respond("text/html", body)
++        self.send_error(404)
++
++    def log_message(self, format, *args):
++        pass
++
++
++SERVER = None
++
++
++def base_url(path, host="127.0.0.1"):
++    return f"http://{host}:{SERVER.server_port}{path}"
++
++
++def project_observed_headers(path):
++    with SERVER.lock:
++        return [entry["accept_language"] for entry in SERVER.observed if entry["path"] == path]
++
++
++def fixture_hits(path):
++    with SERVER.lock:
++        return SERVER.hits.get(path, 0)
++
++
++def reset_fixture():
++    with SERVER.lock:
++        SERVER.observed = []
++        SERVER.hits = {}
++
++
++def setUpModule():
++    global SERVER
++    SERVER = LocalHTTPServer(("127.0.0.1", 0), FixtureHandler)
++    SERVER.observed = []
++    SERVER.hits = {}
++    SERVER.lock = threading.Lock()
++    threading.Thread(target=SERVER.serve_forever, daemon=True).start()
++
++
++def tearDownModule():
++    if SERVER is not None:
++        SERVER.shutdown()
++        SERVER.server_close()
++
++
++def wait_page_ready(browser):
++    def ready():
++        state = browser.evaluate_json(
++            "JSON.stringify({"
++            "fetch: window.fetchResult !== null, "
++            "workers: window.workerMessages.filter(m => m && m.kind === 'worker').length, "
++            "children: window.messages.filter(m => m && m.kind === 'child').length"
++            "})"
++        )
++        return state["fetch"] and state["workers"] >= 1 and state["children"] >= 1
++
++    wait_until("the page fixture, worker, and iframe reported in", ready, tolerate_errors=True)
++
++
++def wait_compat_page_ready(browser):
++    def ready():
++        state = browser.evaluate_json(
++            "JSON.stringify({"
++            "fetch: window.fetchResult !== null, "
++            "children: window.messages.filter(m => m && m.kind === 'child').length"
++            "})"
++        )
++        return state["fetch"] and state["children"] >= 1
++
++    wait_until("the compat page fixture and iframe reported in", ready, tolerate_errors=True)
++
++
++def page_snapshot(browser, request_reports=False):
++    if request_reports:
++        counts = browser.evaluate_json(
++            "JSON.stringify({"
++            "workers: window.workerMessages.length, children: window.messages.length"
++            "})"
++        )
++        browser.evaluate("(window.requestChildReport(), window.requestWorkerReport(), true)")
++        wait_until(
++            "fresh worker and iframe reports arrive",
++            lambda: (
++                lambda state: state["workers"] > counts["workers"] and state["children"] > counts["children"]
++            )(
++                browser.evaluate_json(
++                    "JSON.stringify({"
++                    "workers: window.workerMessages.length, children: window.messages.length"
++                    "})"
++                )
++            ),
++            tolerate_errors=True,
++        )
++    return browser.evaluate_json(PAGE_SNAPSHOT_JS)
++
++
++def latest_worker_message(snapshot):
++    messages = [message for message in snapshot["workerMessages"] if message and message.get("kind") == "worker"]
++    assert messages, f"no worker message arrived: {snapshot['workerMessages']}"
++    return messages[-1]
++
++
++def latest_child_message(snapshot):
++    messages = [message for message in snapshot["childMessages"] if message and message.get("kind") == "child"]
++    assert messages, f"no child message arrived: {snapshot['childMessages']}"
++    return messages[-1]
++
++
++def launch_page(profile, host="127.0.0.1", path="/page", extra_args=()):
++    browser = Browser(profile.root, base_url(path, host), path, extra_args=extra_args)
++    wait_page_ready(browser)
++    return browser
++
++
++class AntiFingerprintingBehaviourTests(unittest.TestCase):
++    def setUp(self):
++        reset_fixture()
++
++    def test_hardware_concurrency_cap_in_page_cross_site_iframe_and_worker(self):
++        expected = EXPECTED_ENABLED_CPU
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile)
++            try:
++                snapshot = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        child = latest_child_message(snapshot)
++        worker = latest_worker_message(snapshot)
++        self.assertEqual(snapshot["hardwareConcurrency"], expected, "page realm")
++        if (os.cpu_count() or 0) >= 4:
++            self.assertEqual(snapshot["hardwareConcurrency"], 4, "host has four or more processors")
++        for label, value in (("page", snapshot["hardwareConcurrency"]), ("iframe", child["hardwareConcurrency"]), ("worker", worker["hardwareConcurrency"])):
++            self.assertGreaterEqual(value, 1, f"{label} hardwareConcurrency never 0")
++            self.assertLessEqual(value, 4, f"{label} hardwareConcurrency never exceeds 4")
++        self.assertEqual(child["hardwareConcurrency"], expected, "cross-site iframe realm")
++        self.assertEqual(worker["hardwareConcurrency"], expected, "dedicated worker realm")
++
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            browser = launch_page(profile)
++            try:
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        self.assertEqual(disabled["hardwareConcurrency"], os.cpu_count(), "disabled reports the real processor count")
++
++    def test_identity_chrome_macos_webgl_and_non_tier_a_boundaries(self):
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile)
++            try:
++                enabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            browser = launch_page(profile)
++            try:
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        with TempProfile() as profile:
++            browser = launch_page(profile)
++            try:
++                absent = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        self.assertEqual(enabled["userAgent"], FROZEN_UA)
++        self.assertEqual(enabled["platform"], "MacIntel")
++        self.assertEqual(enabled["vendor"], "Google Inc.")
++        self.assertEqual(enabled["productSub"], "20030107")
++        self.assertEqual(enabled["appVersion"], FROZEN_APP_VERSION)
++        self.assertEqual(enabled["hardwareConcurrency"], EXPECTED_ENABLED_CPU)
++        self.assertIsNotNone(enabled["webgl"], "WebGL context is available")
++        self.assertEqual(enabled["webgl"]["vendor"], "WebKit")
++        self.assertEqual(enabled["webgl"]["renderer"], "WebKit WebGL")
++
++        # Behaviour 12: the separate WebGL patch and non-Tier-A surfaces never change with the setting.
++        self.assertEqual(enabled["webgl"]["debugExtension"], "null")
++        self.assertEqual(disabled["webgl"]["debugExtension"], "null")
++        self.assertEqual(enabled["webgl"]["version"], disabled["webgl"]["version"])
++        self.assertEqual(enabled["webgl"]["maxTextureSize"], disabled["webgl"]["maxTextureSize"])
++        self.assertEqual(enabled["webgl"]["readPixel"], disabled["webgl"]["readPixel"])
++        self.assertEqual(enabled["canvasHash"], disabled["canvasHash"])
++        self.assertEqual(enabled["deviceMemory"], disabled["deviceMemory"])
++        self.assertEqual(enabled["windowDevicePixelRatio"], disabled["windowDevicePixelRatio"])
++        self.assertEqual(enabled["screen"]["availLeft"], disabled["screen"]["availLeft"])
++        self.assertEqual(enabled["screen"]["availTop"], disabled["screen"]["availTop"])
++        self.assertEqual(enabled["screen"]["isExtended"], disabled["screen"]["isExtended"])
++        self.assertEqual(enabled["screen"]["hasIsExtended"], disabled["screen"]["hasIsExtended"])
++        self.assertEqual(enabled["screen"]["hasDevicePixelRatio"], disabled["screen"]["hasDevicePixelRatio"])
++        self.assertEqual(enabled["screen"]["devicePixelRatio"], disabled["screen"]["devicePixelRatio"])
++
++        # Behaviour 1: an explicit false is indistinguishable from an absent key.
++        for key in (
++            "userAgent", "platform", "vendor", "productSub", "appVersion", "hardwareConcurrency",
++            "language", "languages", "deviceMemory", "offsets", "intlTimeZone", "screen",
++            "innerWidth", "innerHeight", "clientWidth", "clientHeight", "windowDevicePixelRatio",
++            "canvasHash", "fetchResult",
++        ):
++            self.assertEqual(disabled[key], absent[key], f"explicit false matches absent for {key}")
++
++    def test_identity_overrides_firefox_preset_and_gecko_compatibility_mode(self):
++        # The compat fixture is served on the bootstrap page's exact origin and has no dedicated
++        # worker: creating a Worker on this build swaps the main-frame renderer, dropping the
++        # process-global navigator compatibility mode that the bootstrap page set.
++        compat_url = base_url("/compat-page")
++
++        def launch_gecko(profile):
++            browser = Browser(
++                profile.root,
++                base_url("/bootstrap-gecko"),
++                "/bootstrap-gecko",
++                extra_args=("--expose-internals-object", "--user-agent-preset=Firefox Linux Desktop"),
++                wait_url=compat_url,
++                wait_title="/compat-page",
++            )
++            try:
++                wait_compat_page_ready(browser)
++                return page_snapshot(browser)
++            finally:
++                browser.close()
++
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            enabled = launch_gecko(profile)
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            disabled = launch_gecko(profile)
++
++        self.assertTrue(disabled["userAgent"].startswith(FIREFOX_PRESET_UA_PREFIX), disabled["userAgent"])
++        self.assertEqual(disabled["platform"], "Linux x86_64")
++        self.assertEqual(disabled["vendor"], "", "gecko compatibility mode is in force when off")
++        self.assertEqual(disabled["productSub"], "20100101")
++        self.assertEqual(disabled["appVersion"], "5.0 (X11)")
++
++        self.assertEqual(enabled["userAgent"], FROZEN_UA)
++        self.assertEqual(enabled["platform"], "MacIntel")
++        self.assertEqual(enabled["vendor"], "Google Inc.")
++        self.assertEqual(enabled["productSub"], "20030107")
++        self.assertEqual(enabled["appVersion"], FROZEN_APP_VERSION)
++        self.assertEqual(enabled["hardwareConcurrency"], EXPECTED_ENABLED_CPU)
++
++    def test_identity_overrides_webkit_compatibility_mode_and_cap(self):
++        # Same-origin, worker-free compat fixture for the same reason as the gecko test above.
++        compat_url = base_url("/compat-page")
++
++        def launch_webkit(profile):
++            browser = Browser(
++                profile.root,
++                base_url("/bootstrap-webkit"),
++                "/bootstrap-webkit",
++                extra_args=("--expose-internals-object",),
++                wait_url=compat_url,
++                wait_title="/compat-page",
++            )
++            try:
++                wait_compat_page_ready(browser)
++                return page_snapshot(browser)
++            finally:
++                browser.close()
++
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            enabled = launch_webkit(profile)
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            disabled = launch_webkit(profile)
++
++        self.assertEqual(disabled["vendor"], "Apple Computer, Inc.", "webkit compatibility mode is in force when off")
++        self.assertEqual(disabled["productSub"], "20030107")
++        self.assertEqual(disabled["platform"], "Linux x86_64")
++        if (os.cpu_count() or 0) >= 8:
++            self.assertEqual(disabled["hardwareConcurrency"], 8, "existing WebKit-mode 4/8 cap while off")
++
++        self.assertEqual(enabled["userAgent"], FROZEN_UA)
++        self.assertEqual(enabled["platform"], "MacIntel")
++        self.assertEqual(enabled["vendor"], "Google Inc.")
++        self.assertEqual(enabled["productSub"], "20030107")
++        self.assertEqual(enabled["hardwareConcurrency"], EXPECTED_ENABLED_CPU)
++        if (os.cpu_count() or 0) >= 8:
++            self.assertEqual(enabled["hardwareConcurrency"], 4, "Tier A cap applies before the WebKit-mode cap")
++
++    def test_utc_timezone_in_page_iframe_worker_across_reload_and_restored(self):
++        extra_args = ("--default-time-zone=America/New_York",)
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile, extra_args=extra_args)
++            try:
++                first = page_snapshot(browser)
++                first_document = browser.evaluate("window.__documentId")
++                browser.evaluate("setTimeout(() => location.reload(), 0)")
++                wait_until(
++                    "the reload creates a new document",
++                    lambda: browser.evaluate("window.__documentId") != first_document,
++                    tolerate_errors=True,
++                )
++                wait_page_ready(browser)
++                reloaded = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        for label, snapshot in (("first load", first), ("after reload", reloaded)):
++            with self.subTest(stage=label):
++                self.assertEqual(snapshot["offsets"], [0, 0], f"page offsets on {label}")
++                self.assertEqual(snapshot["intlTimeZone"], "UTC", f"page Intl time zone on {label}")
++                self.assertTrue(snapshot["utcLocalMatches"], f"local date components match UTC on {label}")
++                child = latest_child_message(snapshot)
++                self.assertEqual(child["offsets"], [0, 0], f"iframe offsets on {label}")
++                self.assertEqual(child["intlTimeZone"], "UTC", f"iframe Intl time zone on {label}")
++                worker = latest_worker_message(snapshot)
++                self.assertEqual(worker["offsets"], [0, 0], f"worker offsets on {label}")
++                self.assertEqual(worker["intlTimeZone"], "UTC", f"worker Intl time zone on {label}")
++                self.assertTrue(worker["utcLocalMatches"], f"worker local date fields match UTC on {label}")
++
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            browser = launch_page(profile, extra_args=extra_args)
++            try:
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        self.assertEqual(disabled["offsets"], [300, 240], "configured America/New_York offsets restored")
++        self.assertEqual(disabled["intlTimeZone"], "America/New_York")
++        self.assertFalse(disabled["utcLocalMatches"])
++
++    def test_pinned_languages_and_accept_language_headers(self):
++        header_paths = ("/page", "/sub.js", "/fetch", "/worker.js", "/worker-fetch", "/child")
++        with TempProfile({"antiFingerprinting": True, "languages": ["fr-FR", "fr"]}) as profile:
++            browser = launch_page(profile)
++            try:
++                wait_until(
++                    "every fixture request reached the server",
++                    lambda: all(project_observed_headers(path) for path in header_paths),
++                )
++                snapshot = page_snapshot(browser)
++            finally:
++                browser.close()
++        enabled_headers = {path: project_observed_headers(path) for path in header_paths}
++
++        child = latest_child_message(snapshot)
++        worker = latest_worker_message(snapshot)
++        self.assertEqual(snapshot["language"], "en-US")
++        self.assertEqual(snapshot["languages"], ["en-US", "en"])
++        self.assertEqual(child["language"], "en-US", "iframe language")
++        self.assertEqual(child["languages"], ["en-US", "en"], "iframe languages")
++        self.assertEqual(worker["language"], "en-US", "worker language")
++        self.assertEqual(worker["languages"], ["en-US", "en"], "worker languages")
++        for path in header_paths:
++            with self.subTest(path=path):
++                headers = enabled_headers[path]
++                self.assertTrue(headers, f"no request observed for {path}")
++                for value in headers:
++                    self.assertEqual(value, "en-US,en", f"Accept-Language on {path}")
++
++        reset_fixture()
++        with TempProfile({"antiFingerprinting": False, "languages": ["fr-FR", "fr"]}) as profile:
++            browser = launch_page(profile)
++            try:
++                wait_until(
++                    "every fixture request reached the server",
++                    lambda: all(project_observed_headers(path) for path in header_paths),
++                )
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        self.assertEqual(disabled["language"], "fr-FR")
++        self.assertEqual(disabled["languages"], ["fr-FR", "fr"])
++        for path in header_paths:
++            with self.subTest(path=path, state="disabled"):
++                for value in project_observed_headers(path):
++                    self.assertEqual(value, "fr-FR,fr", f"Accept-Language on {path}")
++
++    def test_screen_bucketing_and_preserved_screen_fields(self):
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile)
++            try:
++                enabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            browser = launch_page(profile)
++            try:
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        real = disabled["screen"]
++        bucketed = enabled["screen"]
++
++        def bucket(value):
++            return 0 if value <= 0 else (value // 200) * 200
++
++        for key in ("width", "height", "availWidth", "availHeight"):
++            with self.subTest(field=key):
++                self.assertEqual(bucketed[key], bucket(real[key]), key)
++                self.assertEqual(bucketed[key] % 200, 0, f"{key} is a multiple of 200")
++                self.assertLessEqual(bucketed[key], real[key], f"{key} never exceeds the real value")
++        self.assertLessEqual(bucketed["availWidth"], bucketed["width"])
++        self.assertLessEqual(bucketed["availHeight"], bucketed["height"])
++        self.assertEqual(bucketed["colorDepth"], 24)
++        self.assertEqual(bucketed["pixelDepth"], 24)
++        for key in ("availLeft", "availTop", "isExtended", "hasIsExtended", "hasDevicePixelRatio"):
++            self.assertEqual(bucketed[key], real[key], f"{key} is unchanged")
++
++        self.assertTrue(enabled["media"]["deviceWidthExact"], "device-width media follows bucketed screen.width")
++        self.assertTrue(enabled["media"]["deviceWidthRange"])
++        self.assertTrue(enabled["media"]["deviceHeightExact"], "device-height media follows bucketed screen.height")
++        if real["width"] == 1920:
++            self.assertEqual(bucketed["width"], 1800)
++            self.assertTrue(enabled["media"]["deviceWidth1800"])
++            self.assertFalse(enabled["media"]["deviceWidth1920"], "real screen width is not exposed")
++        if real["height"] == 1080:
++            self.assertEqual(bucketed["height"], 1000)
++            self.assertTrue(enabled["media"]["deviceHeight1000"])
++            self.assertFalse(enabled["media"]["deviceHeight1080"], "real screen height is not exposed")
++
++    def test_layout_viewport_and_viewport_media_queries_unchanged(self):
++        extra_args = ("--window-width=1023", "--window-height=737")
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile, extra_args=extra_args)
++            try:
++                enabled = page_snapshot(browser)
++            finally:
++                browser.close()
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            browser = launch_page(profile, extra_args=extra_args)
++            try:
++                disabled = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        for key in ("innerWidth", "innerHeight", "clientWidth", "clientHeight"):
++            self.assertEqual(enabled[key], disabled[key], f"{key} is unchanged by the setting")
++        for key in ("viewportWidthRange", "viewportHeightRange"):
++            self.assertEqual(enabled["media"][key], disabled["media"][key], f"{key} media query is unchanged")
++            self.assertTrue(enabled["media"][key])
++        self.assertTrue(enabled["media"]["deviceWidthExact"], "device-width matches the bucketed screen")
++        self.assertTrue(enabled["media"]["deviceWidthRange"])
++        self.assertTrue(enabled["media"]["deviceWidth1800"])
++        self.assertFalse(enabled["media"]["deviceWidth1920"], "device-width is not the real screen width")
++
++    def test_identity_and_values_uniform_across_origins_frames_and_workers(self):
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile, host="127.0.0.1", path="/page")
++            try:
++                first_origin = page_snapshot(browser)
++            finally:
++                browser.close()
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = launch_page(profile, host="localhost", path="/page2")
++            try:
++                second_origin = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        def assert_coherent_identity(label, snapshot):
++            self.assertEqual(snapshot["userAgent"], FROZEN_UA, f"{label} page userAgent")
++            self.assertEqual(snapshot["platform"], "MacIntel", f"{label} page platform")
++            self.assertEqual(snapshot["vendor"], "Google Inc.", f"{label} page vendor")
++            self.assertEqual(snapshot["productSub"], "20030107", f"{label} page productSub")
++            self.assertEqual(snapshot["hardwareConcurrency"], EXPECTED_ENABLED_CPU, f"{label} page hardwareConcurrency")
++            self.assertEqual(snapshot["language"], "en-US", f"{label} page language")
++            self.assertEqual(snapshot["languages"], ["en-US", "en"], f"{label} page languages")
++            self.assertEqual(snapshot["offsets"], [0, 0], f"{label} page offsets")
++            self.assertEqual(snapshot["intlTimeZone"], "UTC", f"{label} page time zone")
++
++            child = latest_child_message(snapshot)
++            self.assertEqual(child["userAgent"], FROZEN_UA, f"{label} iframe userAgent")
++            self.assertEqual(child["platform"], "MacIntel", f"{label} iframe platform")
++            self.assertEqual(child["vendor"], "Google Inc.", f"{label} iframe vendor")
++            self.assertEqual(child["productSub"], "20030107", f"{label} iframe productSub")
++            self.assertEqual(child["hardwareConcurrency"], EXPECTED_ENABLED_CPU, f"{label} iframe hardwareConcurrency")
++            self.assertEqual(child["language"], "en-US", f"{label} iframe language")
++            self.assertEqual(child["languages"], ["en-US", "en"], f"{label} iframe languages")
++            self.assertEqual(child["offsets"], [0, 0], f"{label} iframe offsets")
++            self.assertEqual(child["intlTimeZone"], "UTC", f"{label} iframe time zone")
++            for key in ("width", "height", "availWidth", "availHeight"):
++                self.assertEqual(child["screen"][key] % 200, 0, f"{label} iframe screen.{key} is bucketed")
++
++            worker = latest_worker_message(snapshot)
++            self.assertEqual(worker["userAgent"], FROZEN_UA, f"{label} worker userAgent")
++            self.assertEqual(worker["platform"], "MacIntel", f"{label} worker platform")
++            self.assertEqual(worker["hardwareConcurrency"], EXPECTED_ENABLED_CPU, f"{label} worker hardwareConcurrency")
++            self.assertEqual(worker["language"], "en-US", f"{label} worker language")
++            self.assertEqual(worker["languages"], ["en-US", "en"], f"{label} worker languages")
++            self.assertEqual(worker["offsets"], [0, 0], f"{label} worker offsets")
++            self.assertEqual(worker["intlTimeZone"], "UTC", f"{label} worker time zone")
++
++        assert_coherent_identity("127.0.0.1 page", first_origin)
++        assert_coherent_identity("localhost page", second_origin)
++        for key in ("userAgent", "platform", "vendor", "productSub", "hardwareConcurrency", "language", "languages", "offsets", "intlTimeZone"):
++            self.assertEqual(first_origin[key], second_origin[key], f"{key} equal across origins")
++        for key in ("width", "height", "availWidth", "availHeight"):
++            self.assertEqual(first_origin["screen"][key], second_origin["screen"][key], f"screen.{key} equal across origins")
++
++    def test_settings_file_edit_while_running_is_ignored_until_restart(self):
++        with TempProfile() as profile:
++            browser = launch_page(profile)
++            try:
++                before = page_snapshot(browser)
++                self.assertTrue(before["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), before["userAgent"])
++                self.assertEqual(before["hardwareConcurrency"], os.cpu_count())
++                real_screen_width = before["screen"]["width"]
++                profile.write_settings({"antiFingerprinting": True})
++                document_before = browser.evaluate("window.__documentId")
++                browser.evaluate("setTimeout(() => location.reload(), 0)")
++                wait_until(
++                    "the page reloads after the external Settings.json edit",
++                    lambda: browser.evaluate("window.__documentId") != document_before,
++                    tolerate_errors=True,
++                )
++                wait_page_ready(browser)
++                after_external_edit = page_snapshot(browser)
++            finally:
++                browser.close()
++
++            self.assertTrue(
++                after_external_edit["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX),
++                "an external Settings.json edit does not apply to a running browser",
++            )
++            self.assertEqual(after_external_edit["hardwareConcurrency"], os.cpu_count())
++            self.assertEqual(after_external_edit["screen"]["width"], real_screen_width)
++
++            browser = launch_page(profile)
++            try:
++                restarted = page_snapshot(browser)
++            finally:
++                browser.close()
++
++        self.assertEqual(restarted["userAgent"], FROZEN_UA, "restart reads the edited Settings.json")
++        self.assertEqual(restarted["platform"], "MacIntel")
++        self.assertEqual(restarted["hardwareConcurrency"], EXPECTED_ENABLED_CPU)
++        self.assertEqual(restarted["screen"]["width"], (real_screen_width // 200) * 200)
++
++
++    def test_malformed_and_wrong_type_settings_json_leave_the_setting_off(self):
++        wrong_type_cases = [
++            ("malformed JSON", "{not json", None),
++            ("boolean-like string", '{"antiFingerprinting": "true", "languages": ["fr-FR", "fr"]}', "fr-FR"),
++            ("truthy number", '{"antiFingerprinting": 1}', None),
++            ("truthy array", '{"antiFingerprinting": ["true"]}', None),
++            ("truthy object", '{"antiFingerprinting": {"enabled": true}}', None),
++            ("null", '{"antiFingerprinting": null}', None),
++        ]
++        real_screen_width = None
++        for label, raw, expected_language in wrong_type_cases:
++            with self.subTest(case=label):
++                with TempProfile(raw=raw) as profile:
++                    browser = launch_page(profile)
++                    try:
++                        snapshot = page_snapshot(browser)
++                        self.assertEqual(browser.evaluate("1 + 1"), 2, "the browser did not crash")
++                    finally:
++                        browser.close()
++                self.assertTrue(
++                    snapshot["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX),
++                    f"{label}: userAgent stayed baseline ({snapshot['userAgent']})",
++                )
++                self.assertEqual(snapshot["hardwareConcurrency"], os.cpu_count(), f"{label}: processor count stayed baseline")
++                if real_screen_width is None:
++                    real_screen_width = snapshot["screen"]["width"]
++                self.assertEqual(snapshot["screen"]["width"], real_screen_width, f"{label}: screen width stayed real")
++                if expected_language is not None:
++                    self.assertEqual(snapshot["language"], expected_language, f"{label}: configured languages still apply")
++
++        # The same profile with a valid boolean takes effect after restart.
++        with TempProfile(raw="{not json") as profile:
++            browser = launch_page(profile)
++            try:
++                snapshot = page_snapshot(browser)
++                self.assertTrue(snapshot["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), "malformed JSON stays off on startup")
++                real_screen_width = snapshot["screen"]["width"]
++            finally:
++                browser.close()
++            profile.write_settings({"antiFingerprinting": True, "languages": ["fr-FR", "fr"]})
++            browser = launch_page(profile)
++            try:
++                restarted = page_snapshot(browser)
++            finally:
++                browser.close()
++        self.assertEqual(restarted["userAgent"], FROZEN_UA, "valid boolean after restart")
++        self.assertEqual(restarted["hardwareConcurrency"], EXPECTED_ENABLED_CPU)
++        self.assertEqual(restarted["language"], "en-US")
++        self.assertEqual(restarted["languages"], ["en-US", "en"])
++        self.assertEqual(restarted["screen"]["width"], (real_screen_width // 200) * 200)
++
++
++def main():
++    global LADYBIRD
++    parser = argparse.ArgumentParser()
++    parser.add_argument("ladybird_binary", nargs="?", default=LADYBIRD)
++    parsed, remaining = parser.parse_known_args()
++    LADYBIRD = parsed.ladybird_binary
++    unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/Tests/LibWebView/test-anti-fingerprinting-http-ua.py
+@@ -0,0 +1,335 @@
++#!/usr/bin/env python3
++#
++# Copyright (c) 2026-present, the Ladybird developers.
++#
++# SPDX-License-Identifier: BSD-2-Clause
++"""Contract tests for Tier A anti-fingerprinting's HTTP ``User-Agent`` request header.
++
++See CONTRACT.md lines 35, 41, 72 and 105-106. Only the public ``ladybird`` binary is
++driven (never test mode, never ``~/.config/Ladybird``). Each test launches the browser
++with ``--headless=manual --profile-path=<temp> --devtools=0`` and observes the
++``User-Agent`` header that a local HTTP server receives.
++
++Run with the browser binary as an argument, or set LADYBIRD_BINARY:
++
++    python3 test-anti-fingerprinting-http-ua.py Build/release/bin/ladybird
++
++Optionally followed by unittest test names to run a subset.
++"""
++
++import argparse
++import http.server
++import importlib.util
++import os
++import sys
++import threading
++import unittest
++
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++HERE = Path(__file__).resolve().parent
++
++
++def _load_behaviours_helpers():
++    # Reuse the proven DevTools/TempProfile/Browser harness. The module has an
++    # ``if __name__ == "__main__":`` guard, so loading it runs no tests.
++    path = HERE / "test-anti-fingerprinting-behaviours.py"
++    spec = importlib.util.spec_from_file_location("ladybird_af_behaviours_helpers", path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++AFB = _load_behaviours_helpers()
++wait_until = AFB.wait_until
++Browser = AFB.Browser
++TempProfile = AFB.TempProfile
++
++AFB.LADYBIRD = os.environ.get("LADYBIRD_BINARY") or str(ROOT / "Build/release/bin/ladybird")
++
++# CONTRACT.md lines 41 and 105: exact frozen Chrome-on-macOS Tier A UA string.
++FROZEN_UA = (
++    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
++    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
++)
++FIREFOX_PRESET = "Firefox Linux Desktop"
++
++UA_WORKER_JS = r"""
++function report(fetchDone) {
++    postMessage({
++        kind: 'ua-worker',
++        userAgent: navigator.userAgent,
++        fetchDone: fetchDone === true,
++    });
++}
++fetch('/ua-worker-fetch').then(response => response.text()).then(
++    () => report(true),
++    () => report(false));
++"""
++
++UA_CHILD_HTML = r"""<!doctype html>
++<title>/ua-child</title>
++<script>
++parent.postMessage({ kind: 'ua-child', userAgent: navigator.userAgent }, '*');
++</script>
++"""
++
++UA_PAGE_HTML = r"""<!doctype html>
++<title>/ua-page</title>
++<body>
++<script src="/ua-sub.js"></script>
++<script>
++window.uaPageFetchDone = false;
++window.uaWorkerUserAgent = null;
++window.uaWorkerFetchDone = false;
++window.uaChildUserAgent = null;
++fetch('/ua-fetch').then(response => response.text()).then(() => { window.uaPageFetchDone = true; })
++    .catch(() => {});
++addEventListener('message', event => {
++    if (event.data && event.data.kind === 'ua-child')
++        window.uaChildUserAgent = event.data.userAgent;
++});
++const worker = new Worker('/ua-worker.js');
++worker.onmessage = event => {
++    if (event.data && event.data.kind === 'ua-worker') {
++        window.uaWorkerUserAgent = event.data.userAgent;
++        window.uaWorkerFetchDone = event.data.fetchDone === true;
++    }
++};
++const frame = document.createElement('iframe');
++frame.src = 'http://localhost:{{PORT}}/ua-child';
++document.body.appendChild(frame);
++</script>
++</body>
++"""
++
++UA_PRESET_PAGE_HTML = r"""<!doctype html>
++<title>/ua-preset-page</title>
++<script>
++window.uaPresetFetchDone = false;
++fetch('/ua-preset-fetch').then(response => response.text()).then(() => { window.uaPresetFetchDone = true; })
++    .catch(() => {});
++</script>
++"""
++
++UA_PAGE_STATE_JS = (
++    "JSON.stringify({"
++    "navigatorUserAgent: navigator.userAgent, "
++    "workerUserAgent: window.uaWorkerUserAgent, "
++    "childUserAgent: window.uaChildUserAgent, "
++    "pageFetchDone: window.uaPageFetchDone === true, "
++    "workerFetchDone: window.uaWorkerFetchDone === true"
++    "})"
++)
++
++UA_PRESET_STATE_JS = (
++    "JSON.stringify({"
++    "navigatorUserAgent: navigator.userAgent, "
++    "fetchDone: window.uaPresetFetchDone === true"
++    "})"
++)
++
++
++class UaFixtureHandler(http.server.BaseHTTPRequestHandler):
++    def respond(self, content_type, body):
++        self.send_response(200)
++        self.send_header("Content-Type", content_type)
++        self.send_header("Cache-Control", "no-store")
++        self.end_headers()
++        self.wfile.write(body if isinstance(body, bytes) else body.encode())
++
++    def do_GET(self):
++        server = self.server
++        if self.path == "/favicon.ico":
++            self.send_error(404)
++            return
++        with server.lock:
++            server.ua_headers.setdefault(self.path, []).append(self.headers.get("User-Agent"))
++            server.hits[self.path] = server.hits.get(self.path, 0) + 1
++
++        port = server.server_port
++        if self.path == "/ua-sub.js":
++            return self.respond("application/javascript", "window.uaSubLoaded = true;")
++        if self.path == "/ua-worker.js":
++            return self.respond("application/javascript", UA_WORKER_JS)
++        if self.path in ("/ua-fetch", "/ua-worker-fetch", "/ua-preset-fetch"):
++            return self.respond("text/plain", "ok")
++        if self.path == "/ua-child":
++            return self.respond("text/html", UA_CHILD_HTML)
++        if self.path == "/ua-page":
++            return self.respond("text/html", UA_PAGE_HTML.replace("{{PORT}}", str(port)))
++        if self.path == "/ua-preset-page":
++            return self.respond("text/html", UA_PRESET_PAGE_HTML)
++        self.send_error(404)
++
++    def log_message(self, format, *args):
++        pass
++
++
++class AntiFingerprintingHttpUserAgentTests(unittest.TestCase):
++    def setUp(self):
++        server = AFB.LocalHTTPServer(("127.0.0.1", 0), UaFixtureHandler)
++        server.daemon_threads = True
++        server.lock = threading.Lock()
++        server.ua_headers = {}
++        server.hits = {}
++        self.server = server
++        threading.Thread(target=server.serve_forever, daemon=True).start()
++        self.addCleanup(server.server_close)
++        self.addCleanup(server.shutdown)
++
++    def reset_fixture(self):
++        with self.server.lock:
++            self.server.ua_headers = {}
++            self.server.hits = {}
++
++    def observed(self, path):
++        with self.server.lock:
++            return list(self.server.ua_headers.get(path, []))
++
++    def url(self, path, host="127.0.0.1"):
++        return f"http://{host}:{self.server.server_port}{path}"
++
++    def collect_preset_headers(self, profile, label, preset_args):
++        self.reset_fixture()
++        browser = Browser(
++            profile.root,
++            self.url("/ua-preset-page"),
++            "/ua-preset-page",
++            extra_args=preset_args,
++        )
++        try:
++            wait_until(
++                f"the preset fixture ({label}) requested its page and fetch",
++                lambda: all(self.observed(path) for path in ("/ua-preset-page", "/ua-preset-fetch"))
++                and browser.evaluate_json(UA_PRESET_STATE_JS)["fetchDone"],
++                timeout=10,
++                tolerate_errors=True,
++            )
++            page = browser.evaluate_json(UA_PRESET_STATE_JS)
++        finally:
++            browser.close()
++        headers = {path: self.observed(path) for path in ("/ua-preset-page", "/ua-preset-fetch")}
++        return page, headers
++
++    def _tier_a_page_ready(self, browser):
++        state = browser.evaluate_json(UA_PAGE_STATE_JS)
++        return (
++            state["navigatorUserAgent"] is not None
++            and state["workerUserAgent"] is not None
++            and state["childUserAgent"] is not None
++            and state["pageFetchDone"]
++            and state["workerFetchDone"]
++        )
++
++    def test_http_user_agent_enabled_matches_navigator_across_contexts(self):
++        paths = ("/ua-page", "/ua-sub.js", "/ua-fetch", "/ua-worker.js", "/ua-worker-fetch", "/ua-child")
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            browser = Browser(profile.root, self.url("/ua-page"), "/ua-page")
++            try:
++                wait_until(
++                    "the Tier A fixture requested every path and reported worker and iframe identity",
++                    lambda: all(self.observed(path) for path in paths)
++                    and self._tier_a_page_ready(browser),
++                    timeout=10,
++                    tolerate_errors=True,
++                )
++                page = browser.evaluate_json(UA_PAGE_STATE_JS)
++            finally:
++                browser.close()
++        headers = {path: self.observed(path) for path in paths}
++
++        # Sanity: Tier A JS identity is active in each realm, so the fixture actually ran.
++        self.assertEqual(page["navigatorUserAgent"], FROZEN_UA, "page navigator.userAgent")
++        self.assertEqual(page["workerUserAgent"], FROZEN_UA, "worker navigator.userAgent")
++        self.assertEqual(page["childUserAgent"], FROZEN_UA, "cross-site iframe navigator.userAgent")
++        self.assertTrue(page["pageFetchDone"], "page fetch did not complete")
++        self.assertTrue(page["workerFetchDone"], "worker fetch did not complete")
++
++        missing = [path for path in paths if not headers[path]]
++        self.assertEqual(missing, [], f"no HTTP request observed for {missing}")
++        mismatches = [
++            f"{path}: {value!r}"
++            for path in paths
++            for value in headers[path]
++            if value != FROZEN_UA
++        ]
++        self.assertEqual(
++            mismatches,
++            [],
++            "HTTP User-Agent on every content request must equal the frozen Tier A UA "
++            f"{FROZEN_UA!r}; mismatches: {mismatches}",
++        )
++
++    def test_http_user_agent_overrides_firefox_preset_header(self):
++        preset_args = (f"--user-agent-preset={FIREFOX_PRESET}",)
++        paths = ("/ua-preset-page", "/ua-preset-fetch")
++
++        # Disabled baseline: the preset's Firefox UA goes on the wire, not the frozen Tier A UA.
++        with TempProfile({"antiFingerprinting": False}) as profile:
++            baseline_page, baseline_headers = self.collect_preset_headers(profile, "disabled baseline", preset_args)
++        for path in paths:
++            values = baseline_headers[path]
++            self.assertTrue(values, f"disabled baseline: no HTTP request observed for {path}")
++            for value in values:
++                self.assertIn(
++                    "Firefox/",
++                    value or "",
++                    f"disabled baseline HTTP User-Agent on {path} was {value!r}; expected the Firefox preset UA",
++                )
++                self.assertNotEqual(
++                    value,
++                    FROZEN_UA,
++                    f"disabled baseline HTTP User-Agent on {path} must not be the frozen Tier A UA",
++                )
++
++        with TempProfile({"antiFingerprinting": True}) as profile:
++            enabled_page, enabled_headers = self.collect_preset_headers(profile, "enabled with preset", preset_args)
++            self.assertEqual(enabled_page["navigatorUserAgent"], FROZEN_UA, "enabled navigator.userAgent")
++
++            missing = [path for path in paths if not enabled_headers[path]]
++            self.assertEqual(missing, [], f"no HTTP request observed for {missing}")
++            mismatches = [
++                f"{path}: {value!r}"
++                for path in paths
++                for value in enabled_headers[path]
++                if value != FROZEN_UA
++            ]
++            self.assertEqual(
++                mismatches,
++                [],
++                "Tier A antiFingerprinting must override --user-agent-preset=Firefox Linux Desktop "
++                f"for the HTTP User-Agent header; expected {FROZEN_UA!r}; mismatches: {mismatches}",
++            )
++
++            # Disabling and restarting restores the Firefox preset header.
++            profile.write_settings({"antiFingerprinting": False})
++            restored_page, restored_headers = self.collect_preset_headers(profile, "restored after restart", preset_args)
++        self.assertNotEqual(restored_page["navigatorUserAgent"], FROZEN_UA, "restored navigator.userAgent")
++        for path in paths:
++            values = restored_headers[path]
++            self.assertTrue(values, f"restored: no HTTP request observed for {path}")
++            for value in values:
++                self.assertIn(
++                    "Firefox/",
++                    value or "",
++                    f"restored HTTP User-Agent on {path} was {value!r}; expected the Firefox preset UA again",
++                )
++                self.assertNotEqual(
++                    value,
++                    FROZEN_UA,
++                    f"restored HTTP User-Agent on {path} must not be the frozen Tier A UA",
++                )
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("ladybird_binary", nargs="?", default=AFB.LADYBIRD)
++    parsed, remaining = parser.parse_known_args()
++    AFB.LADYBIRD = parsed.ladybird_binary
++    unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/Tests/LibWebView/test-anti-fingerprinting-settings.py
+@@ -0,0 +1,464 @@
++#!/usr/bin/env python3
++#
++# Copyright (c) 2026-present, the Ladybird developers.
++#
++# SPDX-License-Identifier: BSD-2-Clause
++"""Contract tests for live anti-fingerprinting activation through about:settings.
++
++See CONTRACT.md. Drives ``ladybird-driver`` (headless) with the real settings UI and the
++fixture page exported by test-anti-fingerprinting-behaviours.py: a top-level page on
++127.0.0.1, a cross-site iframe on localhost, and a dedicated worker, all held open while
++``#anti-fingerprinting-toggle`` flips the setting.
++
++Run with the driver binary as an argument, or set LADYBIRD_DRIVER_BINARY:
++
++    python3 test-anti-fingerprinting-settings.py Build/release/bin/ladybird-driver
++"""
++
++import argparse
++import contextlib
++import http.server
++import json
++import os
++import runpy
++import subprocess
++import sys
++import threading
++import time
++import unittest
++
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++HERE = Path(__file__).resolve().parent
++
++behaviours = runpy.run_path(str(HERE / "test-anti-fingerprinting-behaviours.py"))
++webdriver_helpers = runpy.run_path(str(HERE / "test-webdriver-delete-session.py"))
++
++LocalHTTPServer = behaviours["LocalHTTPServer"]
++FixtureHandler = behaviours["FixtureHandler"]
++PAGE_SNAPSHOT_JS = behaviours["PAGE_SNAPSHOT_JS"]
++FROZEN_UA = behaviours["FROZEN_UA"]
++BASELINE_LINUX_UA_PREFIX = behaviours["BASELINE_LINUX_UA_PREFIX"]
++EXPECTED_ENABLED_CPU = behaviours["EXPECTED_ENABLED_CPU"]
++BASELINE_LINUX_PLATFORM = "Linux x86_64"
++BASELINE_VENDOR = "Google Inc."
++BASELINE_PRODUCT_SUB = "20030107"
++TempProfile = behaviours["TempProfile"]
++latest_worker_message = behaviours["latest_worker_message"]
++latest_child_message = behaviours["latest_child_message"]
++terminate = behaviours["terminate"]
++wait_until = behaviours["wait_until"]
++
++DRIVER_BINARY = os.environ.get("LADYBIRD_DRIVER_BINARY") or str(ROOT / "Build/release/bin/ladybird-driver")
++
++LOAD_SETTINGS_SCRIPT = """
++const done = arguments[0];
++document.addEventListener('WebUIMessage', function listener(event) {
++    if (event.detail.name !== 'loadSettings') return;
++    document.removeEventListener('WebUIMessage', listener);
++    done(event.detail.data);
++});
++ladybird.sendMessage('loadCurrentSettings');
++"""
++
++
++def persisted_value(profile):
++    if not profile.config_file.exists():
++        return None
++    try:
++        return profile.read_settings().get("antiFingerprinting")
++    except (json.JSONDecodeError, OSError):
++        return None
++
++
++def bucket(value):
++    return 0 if value <= 0 else (value // 200) * 200
++
++
++class WebDriver:
++    """Minimal WebDriver client: commands with retry on replaced web content, plus helpers."""
++
++    def __init__(self, port, session_id):
++        self.port = port
++        self.session_id = session_id
++
++    def command(self, method, path, body=None, retry_until_success=True, timeout=15):
++        deadline = time.monotonic() + timeout
++        while True:
++            status, payload, raw = webdriver_helpers["request"](
++                self.port, method, f"/session/{self.session_id}{path}", body
++            )
++            if (
++                retry_until_success
++                and status == 500
++                and isinstance(payload.get("value"), dict)
++                and payload["value"].get("message") == "WebContent was replaced while executing the command"
++                and time.monotonic() < deadline
++            ):
++                time.sleep(0.05)
++                continue
++            return status, payload, raw
++
++    def assert_ok(self, status, payload, raw):
++        if status != 200:
++            raise AssertionError(f"WebDriver command failed with HTTP {status}: {raw}")
++
++    def evaluate(self, script):
++        status, payload, raw = self.command("POST", "/execute/sync", {"script": script, "args": []})
++        self.assert_ok(status, payload, raw)
++        return payload["value"]
++
++    def evaluate_json_expression(self, expression):
++        return json.loads(self.evaluate("return JSON.stringify(" + expression + ")"))
++
++    def evaluate_json_string(self, script):
++        return json.loads(self.evaluate("return " + script))
++
++    def navigate(self, url):
++        status, payload, raw = self.command("POST", "/url", {"url": url})
++        self.assert_ok(status, payload, raw)
++
++    def wait_for_page(self, url):
++        wait_until(
++            f"the page is {url}",
++            lambda: self.evaluate("return [location.href, document.readyState]") == [url, "complete"],
++            tolerate_errors=True,
++        )
++
++    def current_window(self):
++        status, payload, raw = self.command("GET", "/window")
++        self.assert_ok(status, payload, raw)
++        return payload["value"]
++
++    def new_tab(self):
++        status, payload, raw = self.command("POST", "/window/new", {"type": "tab"})
++        self.assert_ok(status, payload, raw)
++        return payload["value"]["handle"]
++
++    def switch_to(self, handle):
++        status, payload, raw = self.command("POST", "/window", {"handle": handle})
++        self.assert_ok(status, payload, raw)
++
++    def load_settings(self):
++        status, payload, raw = self.command("POST", "/execute/async", {"script": LOAD_SETTINGS_SCRIPT, "args": []})
++        self.assert_ok(status, payload, raw)
++        return payload["value"]
++
++    def page_fixture_ready(self):
++        state = self.evaluate_json_expression(
++            "({fetch: window.fetchResult !== null, "
++            "workers: window.workerMessages.filter(m => m && m.kind === 'worker').length, "
++            "children: window.messages.filter(m => m && m.kind === 'child').length})"
++        )
++        return state["fetch"] and state["workers"] >= 1 and state["children"] >= 1
++
++
++@contextlib.contextmanager
++def webdriver_session(profile, extra_args=()):
++    process, port = webdriver_helpers["launch_webdriver"](
++        DRIVER_BINARY,
++        "--headless",
++        f"--profile-path={profile.root}",
++        *extra_args,
++        start_new_session=True,
++    )
++    session_id = None
++    try:
++        session_id = webdriver_helpers["create_session"](port)
++        yield WebDriver(port, session_id)
++    finally:
++        try:
++            if session_id is not None:
++                webdriver_helpers["request"](port, "DELETE", f"/session/{session_id}")
++        finally:
++            terminate(process)
++
++
++def request_fresh_reports(driver):
++    """Ask the already-running iframe and worker for new reports; returns whether both arrived."""
++    counts = driver.evaluate_json_expression(
++        "({workers: window.workerMessages.length, children: window.messages.length})"
++    )
++    driver.evaluate("(window.requestChildReport(), window.requestWorkerReport(), true)")
++    deadline = time.monotonic() + 5
++    while time.monotonic() < deadline:
++        state = driver.evaluate_json_expression(
++            "({workers: window.workerMessages.length, children: window.messages.length})"
++        )
++        if state["workers"] > counts["workers"] and state["children"] > counts["children"]:
++            return True
++        time.sleep(0.05)
++    return False
++
++
++def wait_for_snapshot(driver, validate, description, timeout=20):
++    """Poll the live page, existing iframe, and existing worker until validate() accepts."""
++    deadline = time.monotonic() + timeout
++    last_snapshot = None
++    last_error = None
++    while time.monotonic() < deadline:
++        try:
++            request_fresh_reports(driver)
++            last_snapshot = driver.evaluate_json_string(PAGE_SNAPSHOT_JS)
++            if validate(last_snapshot):
++                return last_snapshot
++        except Exception as error:
++            last_error = error
++        time.sleep(0.2)
++    raise AssertionError(
++        f"Timed out waiting for {description} (last error: {last_error!r}; last page: "
++        f"{last_snapshot and {key: last_snapshot.get(key) for key in ('userAgent', 'platform', 'hardwareConcurrency', 'language', 'languages', 'offsets', 'intlTimeZone')}})"
++    )
++
++
++class AntiFingerprintingSettingsTests(unittest.TestCase):
++    def setUp(self):
++        self.server = LocalHTTPServer(("127.0.0.1", 0), FixtureHandler)
++        self.server.observed = []
++        self.server.hits = {}
++        self.server.lock = threading.Lock()
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def tearDown(self):
++        self.server.shutdown()
++        self.server.server_close()
++
++    def page_url(self):
++        return f"http://127.0.0.1:{self.server.server_port}/page"
++
++    def assert_page_tier_a(self, snapshot, real_width, real_height):
++        self.assertEqual(snapshot["userAgent"], FROZEN_UA, "page userAgent")
++        self.assertEqual(snapshot["platform"], "MacIntel", "page platform")
++        self.assertEqual(snapshot["vendor"], "Google Inc.", "page vendor")
++        self.assertEqual(snapshot["productSub"], "20030107", "page productSub")
++        self.assertEqual(snapshot["hardwareConcurrency"], EXPECTED_ENABLED_CPU, "page hardwareConcurrency")
++        self.assertEqual(snapshot["language"], "en-US", "page language")
++        self.assertEqual(snapshot["languages"], ["en-US", "en"], "page languages")
++        self.assertEqual(snapshot["offsets"], [0, 0], "page offsets")
++        self.assertEqual(snapshot["intlTimeZone"], "UTC", "page time zone")
++        self.assertEqual(snapshot["screen"]["width"], bucket(real_width), "page screen.width")
++        self.assertEqual(snapshot["screen"]["height"], bucket(real_height), "page screen.height")
++
++        child = latest_child_message(snapshot)
++        self.assertEqual(child["userAgent"], FROZEN_UA, "iframe userAgent")
++        self.assertEqual(child["platform"], "MacIntel", "iframe platform")
++        self.assertEqual(child["vendor"], "Google Inc.", "iframe vendor")
++        self.assertEqual(child["productSub"], "20030107", "iframe productSub")
++        self.assertEqual(child["hardwareConcurrency"], EXPECTED_ENABLED_CPU, "iframe hardwareConcurrency")
++        self.assertEqual(child["language"], "en-US", "iframe language")
++        self.assertEqual(child["languages"], ["en-US", "en"], "iframe languages")
++        self.assertEqual(child["offsets"], [0, 0], "iframe offsets")
++        self.assertEqual(child["intlTimeZone"], "UTC", "iframe time zone")
++        self.assertEqual(child["screen"]["width"], bucket(real_width), "iframe screen.width")
++        self.assertEqual(child["screen"]["height"], bucket(real_height), "iframe screen.height")
++
++        worker = latest_worker_message(snapshot)
++        self.assertEqual(worker["userAgent"], FROZEN_UA, "worker userAgent")
++        self.assertEqual(worker["platform"], "MacIntel", "worker platform")
++        self.assertEqual(worker["hardwareConcurrency"], EXPECTED_ENABLED_CPU, "worker hardwareConcurrency")
++        self.assertEqual(worker["language"], "en-US", "worker language")
++        self.assertEqual(worker["languages"], ["en-US", "en"], "worker languages")
++        self.assertEqual(worker["offsets"], [0, 0], "worker offsets")
++        self.assertEqual(worker["intlTimeZone"], "UTC", "worker time zone")
++        return True
++
++    def assert_page_restored(self, snapshot, real_width, real_height):
++        self.assertTrue(snapshot["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), f"page userAgent: {snapshot['userAgent']}")
++        self.assertEqual(snapshot["platform"], BASELINE_LINUX_PLATFORM, "page platform")
++        self.assertEqual(snapshot["vendor"], BASELINE_VENDOR, "page vendor")
++        self.assertEqual(snapshot["productSub"], BASELINE_PRODUCT_SUB, "page productSub")
++        self.assertEqual(snapshot["hardwareConcurrency"], os.cpu_count(), "page hardwareConcurrency")
++        self.assertEqual(snapshot["language"], "fr-FR", "page language")
++        self.assertEqual(snapshot["languages"], ["fr-FR", "fr"], "page languages")
++        self.assertEqual(snapshot["offsets"], [300, 240], "page offsets")
++        self.assertEqual(snapshot["intlTimeZone"], "America/New_York", "page time zone")
++        self.assertEqual(snapshot["screen"]["width"], real_width, "page screen.width")
++        self.assertEqual(snapshot["screen"]["height"], real_height, "page screen.height")
++
++        child = latest_child_message(snapshot)
++        self.assertTrue(child["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), "iframe userAgent")
++        self.assertEqual(child["platform"], BASELINE_LINUX_PLATFORM, "iframe platform")
++        self.assertEqual(child["hardwareConcurrency"], os.cpu_count(), "iframe hardwareConcurrency")
++        self.assertEqual(child["language"], "fr-FR", "iframe language")
++        self.assertEqual(child["languages"], ["fr-FR", "fr"], "iframe languages")
++        self.assertEqual(child["offsets"], [300, 240], "iframe offsets")
++        self.assertEqual(child["intlTimeZone"], "America/New_York", "iframe time zone")
++        self.assertEqual(child["screen"]["width"], real_width, "iframe screen.width")
++        self.assertEqual(child["screen"]["height"], real_height, "iframe screen.height")
++
++        worker = latest_worker_message(snapshot)
++        self.assertTrue(worker["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), "worker userAgent")
++        self.assertEqual(worker["platform"], BASELINE_LINUX_PLATFORM, "worker platform")
++        self.assertEqual(worker["hardwareConcurrency"], os.cpu_count(), "worker hardwareConcurrency")
++        self.assertEqual(worker["language"], "fr-FR", "worker language")
++        self.assertEqual(worker["languages"], ["fr-FR", "fr"], "worker languages")
++        self.assertEqual(worker["offsets"], [300, 240], "worker offsets")
++        self.assertEqual(worker["intlTimeZone"], "America/New_York", "worker time zone")
++        return True
++
++    def test_about_settings_live_toggle_applies_persists_and_restores(self):
++        with TempProfile({"languages": ["fr-FR", "fr"]}) as profile:
++            with webdriver_session(profile, ("--default-time-zone=America/New_York",)) as driver:
++                page_url = self.page_url()
++                driver.navigate(page_url)
++                driver.wait_for_page(page_url)
++                wait_until("the page fixture, iframe, and worker are ready", driver.page_fixture_ready, tolerate_errors=True)
++                before = driver.evaluate_json_string(PAGE_SNAPSHOT_JS)
++                self.assertTrue(before["userAgent"].startswith(BASELINE_LINUX_UA_PREFIX), before["userAgent"])
++                self.assertEqual(before["platform"], BASELINE_LINUX_PLATFORM)
++                self.assertEqual(before["hardwareConcurrency"], os.cpu_count())
++                self.assertEqual(before["language"], "fr-FR")
++                self.assertEqual(before["languages"], ["fr-FR", "fr"])
++                self.assertEqual(before["offsets"], [300, 240])
++                self.assertEqual(before["intlTimeZone"], "America/New_York")
++                real_width = before["screen"]["width"]
++                real_height = before["screen"]["height"]
++                page_handle = driver.current_window()
++
++                settings_handle = driver.new_tab()
++                driver.switch_to(settings_handle)
++                driver.navigate("about:settings")
++                driver.wait_for_page("about:settings")
++                driver.evaluate("document.querySelector('#tab-button-privacy').click(); return true")
++
++                # The privacy tab renders synchronously on click: query the contract control once and
++                # assert its presence directly, so a missing control is an AssertionError (not a timeout).
++                toggle_state = driver.evaluate_json_expression(
++                    "(() => { const toggle = document.querySelector('#anti-fingerprinting-toggle');"
++                    " return {present: !!toggle, checked: toggle ? !!toggle.checked : null}; })()"
++                )
++                self.assertTrue(
++                    toggle_state["present"],
++                    "about:settings privacy tab must provide #anti-fingerprinting-toggle for the "
++                    "antiFingerprinting setting per contract Interface (got " + json.dumps(toggle_state) + ")",
++                )
++                self.assertIs(toggle_state["checked"], False, "the #anti-fingerprinting-toggle starts unchecked")
++                settings_before = driver.load_settings()
++                self.assertIn("antiFingerprinting", settings_before, "loadSettings carries antiFingerprinting")
++                self.assertIs(settings_before["antiFingerprinting"], False, "default is false")
++
++                # Toggle the control on. It persists, and the already-running page, iframe, and worker all change.
++                driver.evaluate("document.querySelector('#anti-fingerprinting-toggle').click(); return true")
++                wait_until("Settings.json persists antiFingerprinting: true", lambda: persisted_value(profile) is True)
++                self.assertIs(persisted_value(profile), True)
++                self.assertIs(driver.load_settings()["antiFingerprinting"], True)
++                self.assertIs(driver.evaluate("return document.querySelector('#anti-fingerprinting-toggle').checked"), True)
++
++                driver.switch_to(page_handle)
++                wait_for_snapshot(
++                    driver,
++                    lambda snapshot: self.assert_page_tier_a(snapshot, real_width, real_height),
++                    "Tier A values to apply live to the running page, cross-site iframe, and worker",
++                )
++
++                # Toggle back off. The previously configured values return everywhere, including in the same worker.
++                driver.switch_to(settings_handle)
++                driver.evaluate("document.querySelector('#anti-fingerprinting-toggle').click(); return true")
++                wait_until("Settings.json persists antiFingerprinting: false", lambda: persisted_value(profile) is False)
++                saved = profile.read_settings()
++                self.assertIn("antiFingerprinting", saved, "the serialized setting is emitted as false")
++                self.assertIs(saved["antiFingerprinting"], False)
++                self.assertIs(driver.load_settings()["antiFingerprinting"], False)
++                self.assertIs(driver.evaluate("return document.querySelector('#anti-fingerprinting-toggle').checked"), False)
++
++                driver.switch_to(page_handle)
++                wait_for_snapshot(
++                    driver,
++                    lambda snapshot: self.assert_page_restored(snapshot, real_width, real_height),
++                    "configured languages, timezone, identity, screen, and processor count to return live",
++                )
++
++    def test_malformed_webui_message_is_ignored_and_boolean_payloads_still_work(self):
++        def send_anti_fingerprinting(payload):
++            driver.evaluate(
++                "(function() { try { ladybird.sendMessage('setAntiFingerprinting', " + payload + "); } "
++                "catch (error) { window.__sendError = String(error); } return true; })()"
++            )
++
++        def send_malformed_payloads():
++            driver.evaluate(
++                "(function() { for (const value of ['yes', 'true', 1, 0, [], {}, null]) { "
++                "try { ladybird.sendMessage('setAntiFingerprinting', value); } catch (error) {} } return true; })()"
++            )
++
++        with TempProfile() as profile:
++            with webdriver_session(profile) as driver:
++                driver.navigate("about:settings")
++                driver.wait_for_page("about:settings")
++
++                # The WebUI message boundary is exercised directly (not through the DOM control):
++                # a boolean payload must change and persist the setting.
++                send_anti_fingerprinting("true")
++                deadline = time.monotonic() + 5
++                while time.monotonic() < deadline and persisted_value(profile) is not True:
++                    time.sleep(0.05)
++                self.assertIs(
++                    persisted_value(profile),
++                    True,
++                    "ladybird.sendMessage('setAntiFingerprinting', true) from about:settings must persist "
++                    "antiFingerprinting: true in Settings.json",
++                )
++                deadline = time.monotonic() + 5
++                state = driver.load_settings()
++                while time.monotonic() < deadline and state.get("antiFingerprinting") is not True:
++                    time.sleep(0.05)
++                    state = driver.load_settings()
++                self.assertIs(
++                    state.get("antiFingerprinting"),
++                    True,
++                    "loadSettings must reflect antiFingerprinting: true after setAntiFingerprinting(true)",
++                )
++
++                # Non-boolean payloads are ignored while enabled: no truthy coercion, no persisted value, no crash.
++                send_malformed_payloads()
++                time.sleep(0.3)
++                self.assertIs(
++                    driver.load_settings().get("antiFingerprinting"),
++                    True,
++                    "non-boolean setAntiFingerprinting payloads leave the enabled setting on in loadSettings",
++                )
++                self.assertIs(persisted_value(profile), True, "non-boolean payloads leave persisted antiFingerprinting true")
++                self.assertEqual(driver.evaluate("return 1 + 1"), 2, "the browser still answers")
++
++                # A JSON boolean false payload works too.
++                send_anti_fingerprinting("false")
++                deadline = time.monotonic() + 5
++                while time.monotonic() < deadline and persisted_value(profile) is not False:
++                    time.sleep(0.05)
++                self.assertIs(
++                    persisted_value(profile),
++                    False,
++                    "ladybird.sendMessage('setAntiFingerprinting', false) from about:settings must persist "
++                    "antiFingerprinting: false in Settings.json",
++                )
++                deadline = time.monotonic() + 5
++                state = driver.load_settings()
++                while time.monotonic() < deadline and state.get("antiFingerprinting") is not False:
++                    time.sleep(0.05)
++                    state = driver.load_settings()
++                self.assertIs(state.get("antiFingerprinting"), False, "loadSettings reflects antiFingerprinting: false")
++
++                # Malformed payloads while off never flip it on.
++                send_malformed_payloads()
++                time.sleep(0.3)
++                self.assertIs(
++                    driver.load_settings().get("antiFingerprinting"),
++                    False,
++                    "non-boolean setAntiFingerprinting payloads leave the setting off in loadSettings",
++                )
++                self.assertIs(persisted_value(profile), False, "non-boolean payloads leave persisted antiFingerprinting false")
++                self.assertEqual(driver.evaluate("return 1 + 1"), 2, "the browser still answers")
++
++
++def main():
++    global DRIVER_BINARY
++    parser = argparse.ArgumentParser()
++    parser.add_argument("webdriver_binary", nargs="?", default=DRIVER_BINARY)
++    parsed, remaining = parser.parse_known_args()
++    DRIVER_BINARY = parsed.webdriver_binary
++    unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)
++
++
++if __name__ == "__main__":
++    main()
