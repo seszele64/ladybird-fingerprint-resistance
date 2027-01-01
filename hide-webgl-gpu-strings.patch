@@ -1,0 +1,236 @@
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_gl/extensions.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_gl/extensions.rs
+@@ -68,7 +68,6 @@
+     oes_vertex_array_object::OESVertexArrayObject,
+     web_gl_compressed_texture_s3tc::WebGLCompressedTextureS3tc,
+     web_gl_compressed_texture_s3tc_srgb::WebGLCompressedTextureS3tcSrgb,
+-    web_gl_debug_renderer_info::WebGLDebugRendererInfo,
+     web_gl_draw_buffers::WebGLDrawBuffers,
+ }
+ 
+@@ -89,7 +88,7 @@
+ 
+ // NB: The order is that of getSupportedExtensions(), which pages can observe, and it is not alphabetical.
+ #[rustfmt::skip]
+-static AVAILABLE_WEBGL_EXTENSIONS: [Extension; 53] = [
++static AVAILABLE_WEBGL_EXTENSIONS: [Extension; 52] = [
+     Extension { name: "OES_fbo_render_mipmap", required_angle_extensions: &["GL_OES_fbo_render_mipmap"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL1) },
+     Extension { name: "OES_texture_float", required_angle_extensions: &["GL_OES_texture_float"], kind: Kind::Interface(ExtensionInterface::OESTextureFloat), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
+     Extension { name: "EXT_texture_mirror_clamp_to_edge", required_angle_extensions: &["GL_EXT_texture_mirror_clamp_to_edge"], kind: Kind::NotImplemented, only_for_webgl_version: None },
+@@ -119,7 +118,6 @@
+     Extension { name: "WEBGL_compressed_texture_pvrtc", required_angle_extensions: &["GL_IMG_texture_compression_pvrtc"], kind: Kind::NotImplemented, only_for_webgl_version: None },
+     Extension { name: "EXT_clip_control", required_angle_extensions: &["GL_EXT_clip_control"], kind: Kind::NotImplemented, only_for_webgl_version: None },
+     Extension { name: "EXT_blend_minmax", required_angle_extensions: &["GL_EXT_blend_minmax"], kind: Kind::Interface(ExtensionInterface::EXTBlendMinMax), only_for_webgl_version: Some(WebGLVersion::WebGL1) },
+-    Extension { name: "WEBGL_debug_renderer_info", required_angle_extensions: &[], kind: Kind::Interface(ExtensionInterface::WebGLDebugRendererInfo), only_for_webgl_version: None },
+     Extension { name: "OES_sample_variables", required_angle_extensions: &["GL_OES_sample_variables"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL2) },
+     Extension { name: "WEBGL_render_shared_exponent", required_angle_extensions: &["GL_QCOM_render_shared_exponent"], kind: Kind::NotImplemented, only_for_webgl_version: Some(WebGLVersion::WebGL2) },
+     Extension { name: "WEBGL_debug_shaders", required_angle_extensions: &[], kind: Kind::NotImplemented, only_for_webgl_version: None },
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_gl/mod.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_gl/mod.rs
+@@ -137,6 +137,9 @@
+         ],
+     },
+     /// https://registry.khronos.org/webgl/extensions/WEBGL_debug_renderer_info/
++    // The interface module and IDL are intentionally kept and unregistered, so upstream IDL/CMake lists need no
++    // changes while the extension cannot be exposed through getExtension() or getSupportedExtensions().
++    #[allow(dead_code)]
+     web_gl_debug_renderer_info::WebGLDebugRendererInfo,
+ }
+ 
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_gl/parameters.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_gl/parameters.rs
+@@ -60,12 +60,11 @@
+     GL_TRANSFORM_FEEDBACK_BINDING, GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, GL_TRANSFORM_FEEDBACK_BUFFER_MODE,
+     GL_TRANSFORM_FEEDBACK_BUFFER_SIZE, GL_TRANSFORM_FEEDBACK_BUFFER_START, GL_TRANSFORM_FEEDBACK_PAUSED,
+     GL_TRANSFORM_FEEDBACK_VARYINGS, GL_TRUE, GL_UNIFORM_BUFFER_BINDING, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
+-    GL_UNIFORM_BUFFER_SIZE, GL_UNIFORM_BUFFER_START, GL_UNMASKED_RENDERER_WEBGL, GL_UNMASKED_VENDOR_WEBGL,
+-    GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL, GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT,
+-    GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS,
+-    GL_UNPACK_SKIP_ROWS, GL_UNSIGNED_INT, GL_UNSIGNED_INT_SAMPLER_2D, GL_UNSIGNED_INT_SAMPLER_2D_ARRAY,
+-    GL_UNSIGNED_INT_SAMPLER_3D, GL_UNSIGNED_INT_SAMPLER_CUBE, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3,
+-    GL_UNSIGNED_INT_VEC4, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
++    GL_UNIFORM_BUFFER_SIZE, GL_UNIFORM_BUFFER_START, GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL,
++    GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH,
++    GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNSIGNED_INT, GL_UNSIGNED_INT_SAMPLER_2D,
++    GL_UNSIGNED_INT_SAMPLER_2D_ARRAY, GL_UNSIGNED_INT_SAMPLER_3D, GL_UNSIGNED_INT_SAMPLER_CUBE, GL_UNSIGNED_INT_VEC2,
++    GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
+     GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, GL_VERTEX_ATTRIB_ARRAY_ENABLED,
+     GL_VERTEX_ATTRIB_ARRAY_INTEGER, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, GL_VERTEX_ATTRIB_ARRAY_SIZE,
+     GL_VERTEX_ATTRIB_ARRAY_STRIDE, GL_VERTEX_ATTRIB_ARRAY_TYPE, GL_VIEWPORT,
+@@ -86,15 +85,14 @@
+ use crate::bindings::interface::{Inherits, NavigatorCompatibilityMode, navigator_compatibility_mode};
+ 
+ /// VENDOR, RENDERER, VERSION, and SHADING_LANGUAGE_VERSION name the browser's WebGL implementation rather than the
+-/// GPU, whose own strings are only behind WEBGL_debug_renderer_info. Each engine words them its own way, so the answer
+-/// follows the navigator compatibility mode.
++/// GPU. Each engine words them its own way, so the answer follows the navigator compatibility mode.
+ fn masked_string_parameter(context: &ContextState, cx: &BrandedCallContext<'_>, pname: u32) -> Value {
+     let mode = navigator_compatibility_mode();
+     let webgl2 = context.is_webgl2();
+     let text: &str = match (pname, mode) {
+         (GL_VENDOR, NavigatorCompatibilityMode::Gecko) => "Mozilla",
+         (GL_VENDOR, _) => "WebKit",
+-        (GL_RENDERER, NavigatorCompatibilityMode::Gecko) => return string_value(cx, sanitized_renderer(context)),
++        (GL_RENDERER, NavigatorCompatibilityMode::Gecko) => "Mozilla WebGL",
+         (GL_RENDERER, _) => "WebKit WebGL",
+         (GL_VERSION, NavigatorCompatibilityMode::Chrome) if webgl2 => "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+         (GL_VERSION, NavigatorCompatibilityMode::Chrome) => "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+@@ -114,72 +112,6 @@
+     string_value(cx, Utf16String::from_ascii(text.as_bytes()))
+ }
+ 
+-/// The unmasked vendor: the GPU's, except that a navigator claiming WebKit on macOS answers as that engine does there,
+-/// and one claiming Gecko answers with the vendor's bare name.
+-fn unmasked_vendor(context: &ContextState, cx: &BrandedCallContext<'_>) -> Value {
+-    let vendor = context.proxy.get_string(GL_VENDOR);
+-    let text: Option<&str> = match navigator_compatibility_mode() {
+-        NavigatorCompatibilityMode::WebKit if cfg!(target_os = "macos") => Some("Apple Inc."),
+-        NavigatorCompatibilityMode::Gecko => gpu_vendor_name(&vendor, &context.proxy.get_string(GL_RENDERER)),
+-        _ => None,
+-    };
+-    match text {
+-        Some(text) => string_value(cx, Utf16String::from_ascii(text.as_bytes())),
+-        None => string_value(cx, utf16_string_from_gl_string(&vendor)),
+-    }
+-}
+-
+-/// The unmasked renderer: the GPU's, except that a navigator claiming WebKit on macOS answers as that engine does
+-/// there, and one claiming Gecko answers with a representative device of the GPU's family.
+-fn unmasked_renderer(context: &ContextState, cx: &BrandedCallContext<'_>) -> Value {
+-    match navigator_compatibility_mode() {
+-        NavigatorCompatibilityMode::WebKit if cfg!(target_os = "macos") => {
+-            string_value(cx, Utf16String::from_ascii(b"Apple GPU"))
+-        }
+-        NavigatorCompatibilityMode::Gecko => string_value(cx, sanitized_renderer(context)),
+-        _ => string_parameter(context, cx, GL_RENDERER),
+-    }
+-}
+-
+-/// The GPU vendor's bare name, found in either GL string (an ANGLE renderer string names the vendor in its own
+-/// way), or None for a vendor without one.
+-fn gpu_vendor_name(vendor: &[u8], renderer: &[u8]) -> Option<&'static str> {
+-    let contains = |needle: &str| {
+-        let needle = needle.as_bytes();
+-        [vendor, renderer]
+-            .iter()
+-            .any(|haystack| haystack.windows(needle.len()).any(|window| window == needle))
+-    };
+-    if contains("Apple") {
+-        Some("Apple")
+-    } else if contains("NVIDIA") {
+-        Some("NVIDIA Corporation")
+-    } else if contains("Intel") {
+-        Some("Intel")
+-    } else if contains("AMD") || contains("ATI") {
+-        Some("AMD")
+-    } else if contains("Qualcomm") {
+-        Some("Qualcomm")
+-    } else if contains("ARM") {
+-        Some("ARM")
+-    } else if contains("Mesa") || contains("X.Org") {
+-        Some("Mesa")
+-    } else {
+-        None
+-    }
+-}
+-
+-/// A Gecko-shaped renderer string: a representative device for the GPU's family, marked ", or similar". An Apple GPU
+-/// of any generation reads "Apple M1, or similar"; another GPU keeps its own string with the same marker.
+-fn sanitized_renderer(context: &ContextState) -> Utf16String {
+-    let renderer = context.proxy.get_string(GL_RENDERER);
+-    if gpu_vendor_name(&context.proxy.get_string(GL_VENDOR), &renderer) == Some("Apple") {
+-        return Utf16String::from_ascii(b"Apple M1, or similar");
+-    }
+-    let mut text = String::from_utf8_lossy(&renderer).into_owned();
+-    text.push_str(", or similar");
+-    Utf16String::from_utf8(&text)
+-}
+ use crate::bindings::WebIdlResult;
+ use crate::bindings::interface::{Ref, wrap};
+ use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+@@ -379,21 +311,6 @@
+         GL_TEXTURE_BINDING_2D => object_or_null(cx, context.bound_texture(&context.texture_2d_units)),
+         GL_TEXTURE_BINDING_CUBE_MAP => object_or_null(cx, context.bound_texture(&context.texture_cube_map_units)),
+ 
+-        GL_UNMASKED_VENDOR_WEBGL => {
+-            if context.extension_enabled("WEBGL_debug_renderer_info") {
+-                unmasked_vendor(context, cx)
+-            } else {
+-                null_with_invalid_enum_error(context)
+-            }
+-        }
+-        GL_UNMASKED_RENDERER_WEBGL => {
+-            if context.extension_enabled("WEBGL_debug_renderer_info") {
+-                unmasked_renderer(context, cx)
+-            } else {
+-                null_with_invalid_enum_error(context)
+-            }
+-        }
+-
+         // NB: This has the same value as FRAGMENT_SHADER_DERIVATIVE_HINT_OES.
+         GL_FRAGMENT_SHADER_DERIVATIVE_HINT => {
+             if context.extension_enabled("OES_standard_derivatives") || context.is_webgl2() {
+--- a/Tests/LibWeb/Text/input/navigator-compatibility-mode-webgl.html
++++ b/Tests/LibWeb/Text/input/navigator-compatibility-mode-webgl.html
+@@ -2,25 +2,41 @@
+ <script src="include.js"></script>
+ <script>
+     // WebGL's VENDOR, RENDERER, VERSION, and SHADING_LANGUAGE_VERSION name the engine the navigator claims, in that
+-    // engine's own words, for a context created under each navigator compatibility mode.
++    // engine's own words, for WebGL 1 and 2 contexts created under each navigator compatibility mode. The GPU's own
++    // vendor and renderer strings are not exposed, and the ordinary renderer string is stable across hardware.
+     asyncTest(async done => {
+-        const probe = async mode => {
++        const probe = async (mode, contextName) => {
+             internals.setNavigatorCompatibilityMode(mode);
+             const iframe = document.createElement("iframe");
+             iframe.srcdoc = "<!DOCTYPE html>";
+             const loaded = new Promise(resolve => iframe.onload = resolve);
+             document.body.append(iframe);
+             await loaded;
+-            const gl = iframe.contentDocument.createElement("canvas").getContext("webgl");
+-            // The Gecko-shaped renderer names a representative of this machine's GPU family, so only its marker is stable.
+-            const renderer = gl.getParameter(gl.RENDERER);
+-            println(`${mode}: ${JSON.stringify(gl.getParameter(gl.VENDOR))} ${renderer.endsWith(", or similar") ? "<device>, or similar" : JSON.stringify(renderer)} `
+-                + `${JSON.stringify(gl.getParameter(gl.VERSION))} ${JSON.stringify(gl.getParameter(gl.SHADING_LANGUAGE_VERSION))}`);
++            const gl = iframe.contentDocument.createElement("canvas").getContext(contextName);
++            const supported = gl.getSupportedExtensions();
++            const rawParameter = pname => {
++                const value = gl.getParameter(pname);
++                const error = gl.getError();
++                return `${value === null ? "null" : JSON.stringify(value)} ${error === gl.INVALID_ENUM ? "INVALID_ENUM" : error}`;
++            };
++            // Extension queries must not leave an error behind, so the unmasked parameter probes below each start clean.
++            const exactExtension = gl.getExtension("WEBGL_debug_renderer_info");
++            const mixedCaseExtension = gl.getExtension("WeBgL_DeBuG_rEnDeReR_InFo");
++            const extensionQueryClean = gl.getError() === gl.NO_ERROR
++                && exactExtension === null && mixedCaseExtension === null;
++            println(`${mode} ${contextName}: ${JSON.stringify(gl.getParameter(gl.VENDOR))} `
++                + `${JSON.stringify(gl.getParameter(gl.RENDERER))} ${JSON.stringify(gl.getParameter(gl.VERSION))} `
++                + `${JSON.stringify(gl.getParameter(gl.SHADING_LANGUAGE_VERSION))} `
++                + `debugRenderer=${supported.includes("WEBGL_debug_renderer_info")} `
++                + `exactExtension=${JSON.stringify(exactExtension)} mixedCaseExtension=${JSON.stringify(mixedCaseExtension)} `
++                + `extensionQueryClean=${extensionQueryClean} `
++                + `unmaskedVendor=${rawParameter(0x9245)} unmaskedRenderer=${rawParameter(0x9246)}`);
+             iframe.remove();
+         };
+         try {
+             for (const mode of ["chrome", "gecko", "webkit"])
+-                await probe(mode);
++                for (const contextName of ["webgl", "webgl2"])
++                    await probe(mode, contextName);
+         } finally {
+             internals.setNavigatorCompatibilityMode("chrome");
+             done();
+--- a/Tests/LibWeb/Text/expected/navigator-compatibility-mode-webgl.txt
++++ b/Tests/LibWeb/Text/expected/navigator-compatibility-mode-webgl.txt
+@@ -1,3 +1,6 @@
+-chrome: "WebKit" "WebKit WebGL" "WebGL 1.0 (OpenGL ES 2.0 Chromium)" "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)"
+-gecko: "Mozilla" <device>, or similar "WebGL 1.0" "WebGL GLSL ES 1.0"
+-webkit: "WebKit" "WebKit WebGL" "WebGL 1.0" "WebGL GLSL ES 1.0 (1.0)"
++chrome webgl: "WebKit" "WebKit WebGL" "WebGL 1.0 (OpenGL ES 2.0 Chromium)" "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
++chrome webgl2: "WebKit" "WebKit WebGL" "WebGL 2.0 (OpenGL ES 3.0 Chromium)" "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
++gecko webgl: "Mozilla" "Mozilla WebGL" "WebGL 1.0" "WebGL GLSL ES 1.0" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
++gecko webgl2: "Mozilla" "Mozilla WebGL" "WebGL 2.0" "WebGL GLSL ES 3.00" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
++webkit webgl: "WebKit" "WebKit WebGL" "WebGL 1.0" "WebGL GLSL ES 1.0 (1.0)" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
++webkit webgl2: "WebKit" "WebKit WebGL" "WebGL 2.0" "WebGL GLSL ES 3.00" debugRenderer=false exactExtension=null mixedCaseExtension=null extensionQueryClean=true unmaskedVendor=null INVALID_ENUM unmaskedRenderer=null INVALID_ENUM
