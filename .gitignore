@@ -1,0 +1,7 @@
+/ladybird/
+/ladybird-tier-a/
+/dist/
+/.opencode/
+__pycache__/
+*.pyc
+*.log
